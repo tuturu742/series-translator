@@ -1,0 +1,31 @@
+# SeriesDub asr_diarize_worker — WhisperX + word alignment + diarization + Demucs vocal split
+# Target: AMD Strix Halo (gfx1151, 128 GB unified memory) via ROCm/HIP
+FROM rocm/pytorch:latest
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
+    HSA_OVERRIDE_GFX_VERSION=11.5.1 \
+    ROCR_VISIBLE_DEVICES=0 \
+    HIP_VISIBLE_DEVICES=0 \
+    GPU_MAX_HEAP_SIZE=100 \
+    GPU_MAX_ALLOC_PERCENT=100 \
+    PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libsndfile1 \
+        git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Optional model runtimes installed when building full GPU image:
+#   --build-arg INSTALL_ML_DEPS=1
+ARG INSTALL_ML_DEPS=0
+RUN if [ "$INSTALL_ML_DEPS" = "1" ]; then \
+        pip install --no-cache-dir demucs whisperx; \
+    fi
+
+WORKDIR /app
+COPY src/seriesdub /app/src/seriesdub
+
+ENTRYPOINT ["python3", "-m", "seriesdub.entrypoint"]
+CMD ["--stage", "asr"]

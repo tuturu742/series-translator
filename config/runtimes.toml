@@ -1,0 +1,94 @@
+# SeriesDub Manager — Worker Container Runtime Configuration
+# Target Hardware: AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151, 128 GB unified memory)
+# Target OS & Runtime: Linux with Podman (preferred) or Docker, ROCm/HIP & Vulkan passthrough
+# Compatible with both seriesdub.config.RuntimesConfig and seriesdub.runtime.load_runtimes.
+
+[workers.media_worker]
+kind = "container"
+image = "localhost/seriesdub-media-worker:latest"
+devices = []
+mounts = []
+network = "none"
+timeout_s = 7200
+
+[workers.sub_sync_worker]
+kind = "container"
+image = "localhost/seriesdub-sub-sync-worker:latest"
+devices = []
+mounts = []
+network = "none"
+timeout_s = 7200
+
+[workers.video_clean_worker]
+kind = "container"
+image = "localhost/seriesdub-video-clean-worker:latest"
+devices = ["/dev/dri"]
+mounts = []
+network = "none"
+timeout_s = 21600
+
+[workers.video_clean_worker.env]
+GGML_VK_VISIBLE_DEVICES = "0"
+RADV_PERFTEST = "aco"
+
+[workers.asr_diarize_worker]
+kind = "container"
+image = "localhost/seriesdub-asr-diarize-worker:latest"
+devices = ["/dev/kfd", "/dev/dri"]
+mounts = []
+network = "none"
+timeout_s = 21600
+
+[workers.asr_diarize_worker.env]
+HSA_OVERRIDE_GFX_VERSION = "11.5.1"
+ROCR_VISIBLE_DEVICES = "0"
+HIP_VISIBLE_DEVICES = "0"
+GPU_MAX_HEAP_SIZE = "100"
+GPU_MAX_ALLOC_PERCENT = "100"
+PYTORCH_HIP_ALLOC_CONF = "expandable_segments:True"
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = "1"
+
+[workers.wiki_worker]
+kind = "container"
+image = "localhost/seriesdub-wiki-worker:latest"
+devices = []
+mounts = []
+network = "none"
+timeout_s = 7200
+
+[workers.llm_worker]
+kind = "container"
+image = "localhost/seriesdub-llm-worker:latest"
+devices = ["/dev/dri"]
+mounts = []
+network = "host"
+timeout_s = 21600
+
+[workers.llm_worker.env]
+GGML_VK_VISIBLE_DEVICES = "0"
+RADV_PERFTEST = "aco"
+
+[workers.tts_worker]
+kind = "container"
+image = "localhost/seriesdub-tts-worker:latest"
+devices = ["/dev/kfd", "/dev/dri"]
+mounts = []
+network = "none"
+timeout_s = 21600
+
+[workers.tts_worker.env]
+HSA_OVERRIDE_GFX_VERSION = "11.5.1"
+ROCR_VISIBLE_DEVICES = "0"
+HIP_VISIBLE_DEVICES = "0"
+GPU_MAX_HEAP_SIZE = "100"
+GPU_MAX_ALLOC_PERCENT = "100"
+PYTORCH_HIP_ALLOC_CONF = "expandable_segments:True"
+TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL = "1"
+
+[workers.mux_worker]
+kind = "container"
+image = "localhost/seriesdub-mux-worker:latest"
+devices = []
+mounts = []
+network = "none"
+timeout_s = 7200

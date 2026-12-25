@@ -1,0 +1,103 @@
+"""Translate orchestration records to worker inputs without mutating the source manifest."""
+
+import json
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+
+from .. import runtime
+from ..models import Flag, PassResult, ProducedTrack, TrackUpdate
+from ..util import atomic_write_text
+from . import PassContext, PassError
+
+VERSION = 1
+
+
+def run(ctx: PassContext) -> PassResult:
+    name = ctx.spec.name
+    ep = ctx.episode
+    ep.work.mkdir(exist_ok=True, parents=True)
+    profile = ctx.config.model_dump(mode="json")
+    profile.update(profile.pop("series"))
+    profile["plan"] = [*ctx.results, name]
+    manifest = ep.work / "worker-manifest.json"
+    profile["_manifest"] = ctx.rel(manifest)
+    tracks = []
+    if name != "wiki_index":
+        for track in ctx.manifest.tracks:
+            item = track.model_dump(mode="json")
+            item.update(
+                type=track.kind,
+                index=track.stream,
+                language=track.language or "und",
+                disposition={
+                    "drop": "dropped",
+                    "use-base": "used-as-base",
+                    "resync-only": "resync-only",
+                }.get(ctx.overrides.tracks.get(track.id), "kept-as-is"),
+            )
+            path, index = ctx.media(track)
+            if str(path) != track.path:
+                item.update(replacement=str(path), index=index)
+            tracks.append(item)
+        atomic_write_text(
+            manifest, json.dumps({"tracks": tracks, "duration": ctx.manifest.duration_s})
+        )
+    settings = runtime.load_runtimes(ctx.series.dir.parents[1] / "config/runtimes.toml")
+    try:
+        report = runtime.run_stage_in_worker(
+            name,
+            ctx.series.dir,
+            ctx.inputs.source,
+            ep.dir,
+            profile,
+            runtimes=settings,
+            check_cancel=ctx.check_cancel,
+            lease_fd=ctx.lease_fd,
+            progress=ctx.progress,
+            log=ctx.log,
+            extra_inputs=ctx.inputs.sidecars,
+        )
+    except runtime.WorkerExecutionError as exc:
+        raise PassError(str(exc), retryable=exc.retryable) from exc
+    except HTTPError as exc:
+        raise PassError(str(exc), retryable=500 <= exc.code < 600) from exc
+    except (URLError, ConnectionError, TimeoutError) as exc:
+        raise PassError(str(exc), retryable=True) from exc
+    result = PassResult(metrics=report)
+    for warning in report.get("warnings", []):
+        fields = warning if isinstance(warning, dict) else {"message": str(warning)}
+        result.flags.append(Flag.model_validate({"kind": name, **fields}))
+    if name == "sync":
+        for item in json.loads(manifest.read_text())["tracks"]:
+            if "sync" in item:
+                path = item.get("replacement")
+                result.track_updates.append(
+                    TrackUpdate(
+                        track_id=item["id"],
+                        sync=item["sync"],
+                        disposition="resynced" if path else None,
+                        path=ctx.rel(Path(path)) if path else None,
+                    )
+                )
+    if name == "asr":
+        result.outputs.update(segments="work/segments.json", bases="work/base_dubs.json")
+    if name == "separate":
+        for f in ("speech.wav", "accompaniment.wav"):
+            if (ep.work / f).exists():
+                result.outputs[f] = f"work/{f}"
+    if name == "diarize":
+        result.outputs["transcript"] = "work/transcript.json"
+    if name == "video_clean":
+        result.tracks.append(ProducedTrack(kind="video", path="work/video.mkv"))
+    if name == "translate":
+        for lang in report["targets"]:
+            result.outputs[lang] = f"work/{lang}.json"
+            result.tracks.append(
+                ProducedTrack(kind="subtitle", language=lang, path=f"work/generated/{lang}.srt")
+            )
+    if name == "tts":
+        for lang in report["generated"]:
+            result.tracks.append(
+                ProducedTrack(kind="audio", language=lang, path=f"work/generated/{lang}.wav")
+            )
+    return result

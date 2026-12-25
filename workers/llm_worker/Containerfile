@@ -1,0 +1,23 @@
+# SeriesDub llm_worker — llama.cpp Vulkan/ROCm runtime & wiki-grounded two-pass translation
+# Target: AMD Strix Halo (gfx1151, 128 GB unified memory)
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/src \
+    GGML_VK_VISIBLE_DEVICES=0 \
+    RADV_PERFTEST=aco
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        ca-certificates \
+        curl \
+        mesa-vulkan-drivers \
+        libvulkan1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY src/seriesdub /app/src/seriesdub
+
+ENTRYPOINT ["python3", "-m", "seriesdub.entrypoint"]
+CMD ["--stage", "translate"]
