@@ -1,8 +1,10 @@
+import re
+import subprocess
 import threading
 import types
 
 import pytest
-from conftest import OFF, make_audio, make_video
+from conftest import OFF, ffmpeg, make_audio, make_video
 
 from seriesdub import media, passes
 from seriesdub.cli import main
@@ -128,6 +130,40 @@ def test_repaired_track_replaces_its_media(orch, series, fake):
     assert orch.run_once() == {"show/S01E01": "done"}
     out = media.probe(series.episode("S01E01").output)["streams"]
     assert [s["codec_name"] for s in out] == ["h264", "aac", "flac"]
+
+
+def beep_at(path, stream) -> float:
+    """Second at which the beep starts in an audio stream, on the file's own clock."""
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", path, "-map", f"0:{stream}",
+         "-af", "aresample=async=1:first_pts=0,silencedetect=n=-30dB:d=0.3", "-f", "null", "-"],
+        capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    return float(re.search(r"silence_end: ([\d.]+)", out.stderr)[1])
+
+
+@pytest.mark.parametrize("shift", [0.6, -0.6])
+def test_a_shift_survives_packaging_even_when_sound_starts_late(orch, series, fake, shift):
+    beep = "sine=500:d=6,volume='between(t,2,3)':eval=frame"
+    ffmpeg("-f", "lavfi", "-i", "testsrc=s=64x64:r=10:d=8", "-itsoffset", 1, "-f", "lavfi",
+           "-i", beep, "-itsoffset", 1.5, "-f", "lavfi", "-i", beep, "-map", 0, "-map", 1, "-map",
+           2, "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=rus", "-c:a", "aac",
+           series.inbox / "S01E01.mkv")  # fmt: skip
+
+    def sync(ctx):
+        dub = next(t for t in ctx.manifest.tracks if t.role == "dub")
+        path, stream, start = ctx.media(dub)
+        assert path.suffix == ".mka" and stream == 1 and start == pytest.approx(1, abs=0.03)
+        return PassResult(
+            track_updates=[TrackUpdate(track_id=dub.id, disposition="resynced", shift_s=shift)]
+        )
+
+    series.config.write_text(OFF.replace("resync_existing=false", "resync_existing=true"))
+    fake("sync", sync)
+    assert orch.run_once() == {"show/S01E01": "done"}
+    out = series.episode("S01E01").output
+    assert beep_at(out, 1) == pytest.approx(3.0, abs=0.06)
+    assert beep_at(out, 2) == pytest.approx(3.5 + shift, abs=0.06)
 
 
 def test_unavailable_and_blocked_passes_do_not_stop_packaging(orch, series, monkeypatch):

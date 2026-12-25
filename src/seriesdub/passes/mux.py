@@ -9,9 +9,6 @@ from . import PassContext, PassError
 
 VERSION = 1
 
-_COPY_SUBS = {
-    "subrip", "ass", "ssa", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle",
-}  # fmt: skip
 _LOSSLESS_INSTEAD = {"pcm_bluray", "pcm_dvd"}  # Matroska has no mapping for these
 
 
@@ -28,18 +25,25 @@ class Item:
     hearing_impaired: bool = False
     commentary: bool = False
     default: bool = False
+    shift: float = 0.0
 
 
 def _from_track(ctx: PassContext, t: Track, title: str | None = None) -> Item:
-    path, stream = ctx.media(t)
-    if path == Path(t.path):
-        codec = "copy"
-        if t.kind == "subtitle" and t.codec not in _COPY_SUBS:
+    update = ctx.updates().get(t.id)
+    shift = 0.0
+    codec = "copy"
+    if update and update.path:
+        path, stream = ctx.abs(update.path), 0
+        if path.suffix == ".wav":
+            codec = "flac"
+    else:
+        path, stream = Path(t.path), t.stream
+        if update and update.shift_s:  # its own input; the local copy is quicker to read again
+            path, stream, shift = ctx.media(t)
+        if t.kind == "subtitle" and t.codec not in media.COPY_SUBTITLES:
             codec = "srt"
         elif t.codec in _LOSSLESS_INSTEAD:
             codec = "flac"
-    else:  # a repaired file: raw PCM from a resync should not go in as is
-        codec = "copy" if t.kind != "audio" or path.suffix != ".wav" else "flac"
     return Item(
         t.kind,
         path,
@@ -51,6 +55,7 @@ def _from_track(ctx: PassContext, t: Track, title: str | None = None) -> Item:
         t.forced,
         t.hearing_impaired,
         t.role == "commentary",
+        shift=shift,
     )
 
 
@@ -116,14 +121,15 @@ def _choose_defaults(ctx: PassContext, items: list[Item]) -> None:
 
 def command(ctx: PassContext, items: list[Item], out: Path) -> list[str]:
     source = Path(ctx.manifest.source)
-    files = list(dict.fromkeys([source, *(i.path for i in items)]))  # input 0 is the source
+    # Input 0 is the source. A shifted track needs an input of its own.
+    inputs = list(dict.fromkeys([(source, 0.0), *((i.path, i.shift) for i in items)]))
     args: list[str] = []
-    for f in files:
+    for f, shift in inputs:
         if f.suffix.lower() == ".avi":
             args += ["-fflags", "+genpts"]
-        args += ["-i", str(f)]
+        args += media.input_args(f, shift)
     for i in items:
-        args += ["-map", f"{files.index(i.path)}:{i.stream}"]
+        args += ["-map", f"{inputs.index((i.path, i.shift))}:{i.stream}"]
     if ctx.manifest.has_attachments:  # fonts for styled subtitles
         args += ["-map", "0:t", "-c:t", "copy"]
     args += ["-map_metadata", "0", "-map_chapters", "0"]

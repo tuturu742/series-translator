@@ -1,5 +1,6 @@
 """Audio passes. External model processes run without shell expansion."""
 
+import itertools
 import json
 import math
 import re
@@ -9,6 +10,12 @@ import tempfile
 import wave
 from array import array
 from pathlib import Path
+
+from . import speech
+from .media import input_args
+
+# This value of a command setting selects the models in speech.py.
+BUILTIN = ["builtin"]
 
 
 def _save(path, value):
@@ -23,11 +30,10 @@ def _ff(*args):
 
 
 def _input(track):
-    return (
-        ["-i", track["replacement"], "-map", "0:0"]
-        if track.get("replacement")
-        else ["-i", track["path"], "-map", f"0:{track['index']}"]
-    )
+    if track.get("replacement"):
+        return ["-i", track["replacement"], "-map", "0:0"]
+    source = input_args(track["path"], track.get("shift_s", 0))
+    return [*source, "-map", f"0:{track['index']}"]
 
 
 def _original(tracks, lang):
@@ -40,6 +46,7 @@ def _original(tracks, lang):
 # Speech activity proxy, one bit per 50 ms. Integer operations correlate
 # full episodes without adding a numerical runtime to the orchestrator.
 HZ = 20
+TOLERANCE_S = 0.08  # nobody notices less, and the measurement has steps of 0.05
 
 
 def _activity(track):
@@ -65,6 +72,21 @@ def _activity(track):
     energies = [max(samples[i : i + 100]) for i in range(0, len(samples), 100)]
     threshold = max(120, statistics.median(energies) * 0.55)
     return int("".join("1" if e > threshold else "0" for e in reversed(energies)), 2)
+
+
+def _speech_bits(track, work):
+    """Like _activity, from a voice detector: subtitles follow speech, not loudness."""
+    wav = work / "sync-reference.wav"
+    try:
+        _ff(*_input(track), "-af", "aresample=async=1:first_pts=0", "-ar", 16000, "-ac", 1, wav)
+        spans = speech.voice_activity(wav)
+    finally:
+        wav.unlink(missing_ok=True)
+    bits = 0
+    for start, end in spans:
+        a, b = round(start * HZ), round(end * HZ)
+        bits |= ((1 << (b - a)) - 1) << a
+    return bits
 
 
 def _fit(reference, candidate, radius):
@@ -144,7 +166,7 @@ def sync(series, source, episode, config):
     manifest = json.loads(path.read_text())
     tracks = manifest["tracks"]
     original = _original(tracks, config["source_lang"])
-    reference = None
+    reference = voices = None
     warnings = []
     results = {}
     for track in tracks:
@@ -154,6 +176,7 @@ def sync(series, source, episode, config):
         # Explicit reruns always measure original media, never a previous correction.
         if track.pop("sync", None):
             track.pop("replacement", None)
+            track.pop("resync_s", None)
             if track["disposition"] == "resynced":
                 track["disposition"] = "kept-as-is"
         if track["type"] == "audio":
@@ -174,9 +197,15 @@ def sync(series, source, episode, config):
             candidate = _anchors(text)
         else:
             continue
-        if reference is None:
-            reference = _activity(original)
-        offset, scale, confidence = _fit(reference, candidate, HZ * 30)
+        if text is not None and speech.available():
+            if voices is None:
+                voices = _speech_bits(original, episode / "work")
+            against = voices
+        else:
+            if reference is None:
+                reference = _activity(original)
+            against = reference
+        offset, scale, confidence = _fit(against, candidate, HZ * 30)
         track["sync"] = results[key] = dict(
             offset_ms=round(offset * 1000),
             drift_ppm=round((scale - 1) * 1e6),
@@ -185,24 +214,28 @@ def sync(series, source, episode, config):
         if confidence < 0.25:
             warnings.append(f"Track {key}: ambiguous alignment, retained unchanged")
             continue
-        if not offset and scale == 1:
+        length = against.bit_length() / HZ
+        if max(abs(offset), abs(offset + (scale - 1) * length)) < TOLERANCE_S:
             continue
         if text is not None:
             out = episode / "work" / f"sync-{key}.{ext}"
             out.write_text(_shift(text, offset, scale))
         else:
-            out = episode / "work" / f"sync-{key}.flac"
-            delay = (
-                f"adelay={round(offset * 1000)}:all=1"
-                if offset >= 0
-                else f"atrim=start={-offset},asetpts=PTS-STARTPTS"
-            )
-            _ff(
-                *_input(track),
-                "-af",
-                f"aresample=async=1:first_pts=0,atempo={1 / scale},{delay}",
-                out,
-            )
+            out = episode / "work" / f"sync-{key}.mka"
+            if abs(scale - 1) * length < TOLERANCE_S:
+                # The packager moves the track, which keeps its quality and size.
+                track["resync_s"] = round(offset + (scale - 1) * length / 2, 3)
+                if track["disposition"] == "kept-as-is":
+                    track["disposition"] = "resynced"
+                continue
+            else:
+                delay = (
+                    f"adelay={round(offset * 1000)}:all=1"
+                    if offset >= 0
+                    else f"atrim=start={-offset},asetpts=PTS-STARTPTS"
+                )
+                chain = f"aresample=async=1:first_pts=0,atempo={1 / scale},{delay}"
+                _ff(*_input(track), "-af", chain, "-c:a", "aac", "-b:a", "192k", out)
         track["replacement"] = str(out.resolve())
         if track["disposition"] == "kept-as-is":
             track["disposition"] = "resynced"
@@ -210,12 +243,17 @@ def sync(series, source, episode, config):
     return {"sync": results, "warnings": warnings}
 
 
-def _transcribe(work, speech, settings, lang):
+def _transcribe(work, audio, settings, lang):
+    if settings.get("whisperx") == BUILTIN:
+        lines = speech.transcribe(audio, lang)
+        if not lines:
+            raise ValueError("No transcript segments")
+        return lines
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         subprocess.run(
             [
                 *settings.get("whisperx", ["whisperx"]),
-                str(speech),
+                str(audio),
                 "--language",
                 lang,
                 "--output_format",
@@ -226,7 +264,7 @@ def _transcribe(work, speech, settings, lang):
             ],
             check=True,
         )
-        segments = json.loads((Path(tmp) / (speech.stem + ".json")).read_text())["segments"]
+        segments = json.loads((Path(tmp) / (audio.stem + ".json")).read_text())["segments"]
     lines = [
         {k: s[k] for k in ("start", "end", "text", "speaker", "words") if k in s}
         for s in segments
@@ -247,7 +285,12 @@ def separate(series, source, episode, config):
     lang = track["language"] if track["language"] != "und" else config["source_lang"]
     audio = work / "source.wav"
     _ff(*_input(track), "-af", "aresample=async=1:first_pts=0", "-ar", "44100", "-ac", "2", audio)
-    if settings.get("demucs", True):
+    if settings.get("demucs", True) and settings.get("demucs_command") == BUILTIN:
+        vocals = work / "vocals.wav"
+        speech.separate(audio, vocals, work / "accompaniment.wav")
+        audio.unlink()
+        audio = vocals
+    elif settings.get("demucs", True):
         subprocess.run(
             [
                 *settings.get("demucs_command", ["demucs"]),
@@ -286,7 +329,7 @@ def asr(series, source, episode, config):
             and legacy["disposition"] == "used-as-base"
             and legacy is not track
         ):
-            speech = work / f"base-{legacy['id']}.wav"
+            sample = work / f"base-{legacy['id']}.wav"
             _ff(
                 *_input(legacy),
                 "-af",
@@ -295,10 +338,10 @@ def asr(series, source, episode, config):
                 "16000",
                 "-ac",
                 "1",
-                speech,
+                sample,
             )
             language = legacy["language"] if legacy["language"] != "und" else lang
-            bases[language] = _transcribe(work, speech, settings, language)
+            bases[language] = _transcribe(work, sample, settings, language)
     _save(work / "base_dubs.json", bases)
     _save(work / "transcript.json", lines)
     _save(work / "segments.json", lines)
@@ -324,16 +367,23 @@ def diarize(series, source, episode, config):
         warnings.append("No embedding_command, retaining episode-local speaker labels")
     else:
         for i, speaker in enumerate(sorted({line["speaker"] for line in lines} - {"UNKNOWN"})):
-            line = max(
-                (s for s in lines if s["speaker"] == speaker), key=lambda s: s["end"] - s["start"]
-            )
-            duration = min(12, line["end"] - line["start"])
+            # Several of the longest lines describe a voice better than one.
+            spoken = [x for x in lines if x["speaker"] == speaker]
+            picked, duration = [], 0
+            for line in sorted(spoken, key=lambda x: x["start"] - x["end"]):
+                if duration >= 10:
+                    break
+                picked.append(line)
+                duration += line["end"] - line["start"]
             if duration < 1:
                 warnings.append(f"Short reference for {speaker}")
                 continue
             clip = work / f"ref-{i}.wav"
-            _ff("-ss", line["start"], "-i", work / "speech.wav", "-t", duration, clip)
-            if command == ["speechbrain"]:
+            keep = "+".join(f"between(t,{x['start']},{x['end']})" for x in picked)
+            _ff("-i", work / "speech.wav", "-af", f"aselect='{keep}',asetpts=N/SR/TB", clip)
+            if command == BUILTIN:
+                vector = speech.embedding(clip)
+            elif command == ["speechbrain"]:
                 from speechbrain.inference.speaker import EncoderClassifier
 
                 if embedder is None:
@@ -407,6 +457,11 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output):
                 break
     fallback = next(iter(sorted(references)), None)
 
+    ordered = sorted(lines, key=lambda x: x["start"])
+    room = {id(ordered[-1]): 0.0} if ordered else {}
+    for line, following in itertools.pairwise(ordered):
+        room[id(line)] = following["start"] - line["start"] - 0.1
+
     def synthesize(line, raw):
         nonlocal model
         speaker = line.get("speaker", "UNKNOWN")
@@ -422,6 +477,11 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output):
                 )
             )
         if command and reference:
+            if command == BUILTIN:
+                if model is None:
+                    model = speech.Voice()
+                model.say(line["text"], lang, reference, raw)
+                return
             if command == ["chatterbox"]:
                 import torch
                 import torchaudio
@@ -440,6 +500,8 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output):
 
     def render_line(line):
         duration = line["end"] - line["start"]
+        if line["start"] >= 0 and duration > 0:  # it may run on into the silence that follows
+            duration = max(duration, min(room[id(line)], duration + 1.5))
         if line["start"] < 0 or duration <= 0:
             raise ValueError("Invalid speech timing")
         raw = tmp / "clip.wav"
@@ -480,8 +542,9 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output):
 
     with wave.open(str(output), "wb") as stream:
         stream.setparams((1, 2, rate, 0, "NONE", "NONE"))
-        for line in sorted(lines, key=lambda x: x["start"]):
+        for done, line in enumerate(ordered):
             start = round(rate * line["start"])
+            speech.report(done / len(ordered), f"speaking {lang}")
             try:
                 pcm = render_line(line)
             except (
@@ -553,7 +616,7 @@ def tts(series, source, episode, config):
         lines = json.loads((work / f"{lang}.json").read_text())
         with tempfile.TemporaryDirectory(dir=work) as directory:
             tmp = Path(directory)
-            speech = tmp / "speech.wav"
+            voice = tmp / "speech.wav"
             rendered, issues = _render(
                 lines,
                 lang,
@@ -562,7 +625,7 @@ def tts(series, source, episode, config):
                 command,
                 policy.get("max_tts_tempo_stretch", 1.15),
                 tmp,
-                speech,
+                voice,
             )
             warnings.extend(issues)
             if not rendered:
@@ -584,12 +647,12 @@ def tts(series, source, episode, config):
                     "-i",
                     bed,
                     "-i",
-                    speech,
+                    voice,
                     "-filter_complex",
                     graph + "amix=inputs=2:normalize=0,alimiter=latency=1",
                     tmp / "mix.wav",
                 )
-                speech = tmp / "mix.wav"
+                voice = tmp / "mix.wav"
             else:
                 warnings.append(
                     dict(
@@ -598,7 +661,7 @@ def tts(series, source, episode, config):
                         message=f"{lang}: no accompaniment. Enable Demucs for background audio.",
                     )
                 )
-            speech.replace(output / f"{lang}.wav")
+            voice.replace(output / f"{lang}.wav")
         created.append(lang)
     if failed and not created:
         raise ValueError("; ".join(failed))

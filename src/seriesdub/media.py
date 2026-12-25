@@ -9,6 +9,11 @@ from typing import Any
 
 from .proc import run_streaming
 
+# Subtitles that Matroska can hold as they are; others are converted to SubRip.
+COPY_SUBTITLES = {
+    "subrip", "ass", "ssa", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle",
+}  # fmt: skip
+
 
 class MediaError(Exception):
     pass
@@ -34,6 +39,15 @@ def duration(info: dict[str, Any]) -> float:
         return float(info.get("format", {}).get("duration", 0))
     except ValueError:  # "N/A"
         return 0.0
+
+
+def input_args(path: Path | str, shift_s: float = 0.0) -> list[str]:
+    """Open a file so that it plays `shift_s` later, or earlier when negative."""
+    if shift_s > 0:
+        return ["-itsoffset", f"{shift_s:.3f}", "-i", str(path)]
+    if shift_s < 0:
+        return ["-ss", f"{-shift_s:.3f}", "-i", str(path)]
+    return ["-i", str(path)]
 
 
 def is_cover(stream: dict[str, Any]) -> bool:

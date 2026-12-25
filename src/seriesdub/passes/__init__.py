@@ -128,7 +128,16 @@ class PassContext:
                 ))  # fmt: skip
         return out
 
-    def media(self, track: Track) -> tuple[Path, int]:
-        """File and stream index to read for a track, after any repair by an earlier pass."""
+    def media(self, track: Track) -> tuple[Path, int, float]:
+        """File, stream and shift in seconds (see media.input_args) to read a track from.
+
+        This is the version repaired by an earlier pass, else the local copy, else the original.
+        """
         u = self.updates().get(track.id)
-        return (self.abs(u.path), 0) if u and u.path else (Path(track.path), track.stream)
+        if u and u.path:
+            return self.abs(u.path), 0, 0.0
+        shift = (u.shift_s if u else None) or 0.0
+        if self.manifest.local and track.local_stream is not None:
+            shift += self.manifest.local_start_s
+            return self.abs(self.manifest.local), track.local_stream, shift
+        return Path(track.path), track.stream, shift

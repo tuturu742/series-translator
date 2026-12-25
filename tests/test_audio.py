@@ -139,4 +139,5 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         audio._save(self.root / "manifest.json", {"tracks": tracks})
         self.assertEqual(audio.sync(*self.args)["sync"]["1"]["offset_ms"], -500)
         track = json.loads((self.root / "manifest.json").read_text())["tracks"][1]
-        self.assertTrue(Path(track["replacement"]).exists())
+        self.assertAlmostEqual(track["resync_s"], -0.5)  # moved when packaged, not re-encoded
+        self.assertNotIn("replacement", track)

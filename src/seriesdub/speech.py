@@ -1,0 +1,341 @@
+"""Speech models, run inside the speech worker image: see workers/speech_worker/Containerfile.
+
+Nothing here is imported unless a worker is configured to use the built-in models. Audio goes in
+and out through soundfile, because recent torchaudio needs another package for files.
+"""
+
+import functools
+import json
+import os
+from pathlib import Path
+
+RATE = 16000
+WHISPER = {"sv": "KBLab/kb-whisper-large"}  # trained by the Swedish national library
+WHISPER_DEFAULT = "openai/whisper-large-v3"
+SPEAKER_MODEL = "speechbrain/spkrec-ecapa-voxceleb"
+
+MAX_LINE_S = 6.5
+MAX_LINE_CHARS = 84  # two subtitle lines
+
+
+def available() -> bool:
+    import importlib.util
+
+    return all(importlib.util.find_spec(m) for m in ("torch", "silero_vad", "soundfile"))
+
+
+def report(fraction: float, message: str) -> None:
+    print(json.dumps({"progress": fraction, "message": message}), flush=True)
+
+
+def _device() -> str:
+    import torch
+
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _load(path: Path):
+    import soundfile
+
+    audio, rate = soundfile.read(str(path), dtype="float32", always_2d=True)
+    if rate != RATE:
+        raise ValueError(f"{path.name}: expected {RATE} Hz, found {rate}")
+    return audio.mean(axis=1)
+
+
+def _snapshot(repo: str) -> str:
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(repo, local_files_only=True)
+
+
+# --- voice activity -------------------------------------------------------------------------
+
+
+def voice_activity(path: Path) -> list[tuple[float, float]]:
+    """Start and end in seconds of every stretch of speech in a 16 kHz file."""
+    import torch
+    from silero_vad import get_speech_timestamps, load_silero_vad
+
+    torch.set_num_threads(1)  # its small steps get slower with more
+    found = get_speech_timestamps(
+        torch.from_numpy(_load(path)),
+        load_silero_vad(),
+        sampling_rate=RATE,
+        min_silence_duration_ms=200,
+        speech_pad_ms=60,
+    )
+    return [(s["start"] / RATE, s["end"] / RATE) for s in found]
+
+
+# --- vocals and accompaniment ---------------------------------------------------------------
+
+
+def separate(source: Path, vocals: Path, rest: Path) -> None:
+    """Split a 44.1 kHz stereo file with Demucs, a minute at a time to bound memory."""
+    import numpy as np
+    import soundfile
+    import torch
+    from demucs.apply import apply_model
+    from demucs.pretrained import get_model
+
+    model = get_model("htdemucs").to(_device()).eval()
+    voice = model.sources.index("vocals")
+    rate = model.samplerate
+    block, margin = 60 * rate, 2 * rate
+    with (
+        soundfile.SoundFile(str(source)) as f,
+        soundfile.SoundFile(str(vocals), "w", rate, 2, "PCM_16") as out_v,
+        soundfile.SoundFile(str(rest), "w", rate, 2, "PCM_16") as out_r,
+    ):
+        if f.samplerate != rate or f.channels != 2:
+            raise ValueError("Demucs input must be 44.1 kHz stereo")
+        for start in range(0, f.frames, block):
+            report(start / f.frames, "separating vocals")
+            first = max(0, start - margin)
+            f.seek(first)
+            mix = f.read(start - first + block + margin, dtype="float32", always_2d=True)
+            if not np.any(mix):
+                stem = np.zeros_like(mix)
+            else:
+                x = torch.from_numpy(mix.T.copy())
+                mean, std = x.mean(), x.std() + 1e-8
+                with torch.inference_mode():
+                    y = apply_model(model, ((x - mean) / std)[None], device=_device())[0, voice]
+                stem = (y.cpu() * std).numpy().T
+            keep = slice(start - first, start - first + min(block, f.frames - start))
+            out_v.write(np.clip(stem[keep], -1, 1))
+            out_r.write(np.clip(mix[keep] - stem[keep], -1, 1))
+
+
+# --- transcription --------------------------------------------------------------------------
+
+
+def _windows(speech: list[tuple[float, float]], limit: float = 28.0) -> list[tuple[float, float]]:
+    """Group stretches of speech into windows short enough for Whisper, cutting in silence."""
+    out: list[tuple[float, float]] = []
+    for start, end in speech:
+        while end - start > limit:  # talk without a pause: cut it
+            out.append((start, start + limit))
+            start += limit
+        if out and end - out[-1][0] <= limit and start - out[-1][1] < 3:
+            out[-1] = (out[-1][0], end)
+        else:
+            out.append((start, end))
+    return out
+
+
+def _words(audio, speech, language: str) -> list[dict]:
+    import torch
+    from transformers import pipeline
+
+    repo = WHISPER.get(language, WHISPER_DEFAULT)
+    pipe = pipeline(
+        "automatic-speech-recognition",
+        model=_snapshot(repo),
+        torch_dtype=torch.float16 if _device() == "cuda" else torch.float32,
+        device=_device(),
+        model_kwargs={"attn_implementation": "eager"},  # word times come from the attention
+    )
+    windows = _windows(speech)
+    clips = (
+        {"raw": audio[int(a * RATE) : int(b * RATE)], "sampling_rate": RATE} for a, b in windows
+    )
+    options = {"language": language, "task": "transcribe"}
+    words = []
+    results = pipe(clips, batch_size=8, return_timestamps="word", generate_kwargs=options)
+    for n, ((start, end), result) in enumerate(zip(windows, results)):  # noqa: B905
+        report(n / len(windows), "transcribing")
+        for chunk in result["chunks"]:
+            a, b = chunk["timestamp"]
+            a = min(start + (a or 0), end)
+            b = min(start + b, end) if b is not None else end
+            if chunk["text"].strip():
+                words.append({"text": chunk["text"], "start": a, "end": max(a, b)})
+    return words
+
+
+def fit_to_speech(words: list[dict], speech: list[tuple[float, float]]) -> list[dict]:
+    """Take pauses out of word times: Whisper lets a word last until the next one starts."""
+    out = []
+    first = 0
+    for w in words:
+        while first < len(speech) and speech[first][1] <= w["start"]:
+            first += 1
+        # A little slack, because the detector may miss a soft beginning or ending.
+        inside = [
+            (max(a - 0.05, w["start"]), min(b + 0.05, w["end"]))
+            for a, b in speech[first : first + 8]
+            if a < w["end"] and b > w["start"]
+        ]
+        if inside:
+            a, b = max(inside, key=lambda x: x[1] - x[0])
+            w = {**w, "start": a, "end": b}
+        out.append(w)
+    return out
+
+
+def sentences(words: list[dict], pause: float = 0.7) -> list[list[dict]]:
+    out: list[list[dict]] = []
+    for w in words:
+        last = out[-1][-1] if out else None
+        if (
+            last is None
+            or last["text"].rstrip().endswith((".", "?", "!", "…"))
+            or w["start"] - last["end"] > pause
+        ):
+            out.append([])
+        out[-1].append(w)
+    return out
+
+
+def _too_long(words: list[dict]) -> bool:
+    chars = len("".join(w["text"] for w in words).strip())
+    return words[-1]["end"] - words[0]["start"] > MAX_LINE_S or chars > MAX_LINE_CHARS
+
+
+def _split(words: list[dict]) -> list[list[dict]]:
+    """Cut a sentence that is too long for a subtitle, at a comma near its middle if possible."""
+    if not _too_long(words) or len(words) < 2:
+        return [words]
+    middle = len(words) / 2
+    commas = [i + 1 for i, w in enumerate(words[:-1]) if w["text"].rstrip().endswith((",", ";"))]
+    near = [i for i in commas if len(words) / 4 <= i <= 3 * len(words) / 4]
+    cut = min(near, key=lambda i: abs(i - middle)) if near else round(middle)
+    return _split(words[:cut]) + _split(words[cut:])
+
+
+def lines(words: list[dict], speaker_at) -> list[dict]:
+    """Subtitle-sized lines with one speaker each. speaker_at(start, end) names the speaker."""
+    out: list[dict] = []
+    for sentence in sentences(words):
+        speaker = speaker_at(sentence[0]["start"], sentence[-1]["end"])
+        for part in _split(sentence):
+            last = out[-1] if out else None
+            if (
+                last
+                and last["speaker"] == speaker
+                and part[0]["start"] - last["words"][-1]["end"] < 0.4
+                and not _too_long(last["words"] + part)
+            ):
+                last["words"] += part
+            else:
+                out.append({"speaker": speaker, "words": list(part)})
+    for line in out:
+        w = line["words"]
+        line["start"], line["end"] = round(w[0]["start"], 3), round(w[-1]["end"], 3)
+        line["end"] = max(line["end"], round(line["start"] + 0.2, 3))
+        line["text"] = " ".join("".join(x["text"] for x in w).split())
+        del line["words"]
+    return out
+
+
+def transcribe(path: Path, language: str) -> list[dict]:
+    """Lines of {start, end, text, speaker}; speakers are numbered within this file."""
+    audio = _load(path)
+    speech = voice_activity(path)
+    if not speech:
+        return []
+    words = fit_to_speech(_words(audio, speech, language), speech)
+    return lines(words, _speakers(audio, speech))
+
+
+# --- speakers -------------------------------------------------------------------------------
+
+
+@functools.cache
+def _encoder():
+    """On the CPU: it is small, and a GPU would compile kernels for longer than this takes."""
+    import torchaudio
+
+    if not hasattr(torchaudio, "list_audio_backends"):  # gone from 2.9; SpeechBrain still asks
+        torchaudio.list_audio_backends = lambda: ["soundfile"]
+    from speechbrain.inference.speaker import EncoderClassifier
+
+    return EncoderClassifier.from_hparams(
+        source=_snapshot(SPEAKER_MODEL), savedir="/tmp/ecapa", run_opts={"device": "cpu"}
+    )
+
+
+def _embed(clips: list):
+    """Unit-length embeddings of equally long clips."""
+    import numpy as np
+    import torch
+
+    torch.set_num_threads(os.cpu_count() // 2 or 1)
+    out = []
+    for i in range(0, len(clips), 64):
+        with torch.inference_mode():
+            batch = torch.from_numpy(np.stack(clips[i : i + 64]))
+            out.append(_encoder().encode_batch(batch).squeeze(1).cpu().numpy())
+    x = np.concatenate(out)
+    return x / np.linalg.norm(x, axis=1, keepdims=True)
+
+
+def embedding(path: Path) -> list[float]:
+    """The voice in a file: the average over windows like those used to tell speakers apart."""
+    import numpy as np
+
+    audio, n = _load(path), int(1.5 * RATE)
+    starts = range(0, max(1, len(audio) - n + 1), n // 2)
+    mean = _embed([np.resize(audio[i : i + n], n) for i in starts]).mean(axis=0)
+    return (mean / np.linalg.norm(mean)).tolist()
+
+
+def _speakers(audio, speech, size: float = 1.5, step: float = 0.75, distance: float = 0.62):
+    """Cluster short windows of speech by voice; returns a function naming who speaks when."""
+    import numpy as np
+    from sklearn.cluster import AgglomerativeClustering
+
+    spans = []
+    for a, b in speech:
+        starts = np.arange(a, max(a, b - size) + 1e-6, step)
+        spans += [(s, min(s + size, b)) for s in starts if min(s + size, b) - s >= 0.5]
+    n = int(size * RATE)
+    if len(spans) < 2:
+        return lambda start, end: "SPEAKER_00"
+    # Repeat clips shorter than a window instead of padding them: silence is not a voice.
+    clips = [np.resize(audio[int(a * RATE) : int(b * RATE)], n) for a, b in spans]
+    report(0.95, "telling speakers apart")
+    x = _embed(clips)
+    labels = AgglomerativeClustering(
+        n_clusters=None, distance_threshold=distance, metric="cosine", linkage="average"
+    ).fit_predict(x)
+    # A voice heard for only a few seconds is usually a shout or noise from someone known.
+    ids, counts = np.unique(labels, return_counts=True)
+    large = [i for i, c in zip(ids, counts) if c * step >= 6] or [ids[counts.argmax()]]  # noqa: B905
+    centers = np.stack([x[labels == i].mean(axis=0) for i in large])
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    names = (x @ centers.T).argmax(axis=1)
+    mid = np.array([(a + b) / 2 for a, b in spans])
+
+    def speaker_at(start: float, end: float) -> str:
+        inside = names[(mid >= start) & (mid <= end)]
+        if not len(inside):
+            inside = names[[np.abs(mid - (start + end) / 2).argmin()]]
+        return f"SPEAKER_{np.bincount(inside).argmax():02d}"
+
+    return speaker_at
+
+
+# --- voice cloning --------------------------------------------------------------------------
+
+
+class Voice:
+    """Chatterbox. Preparing a reference is slow, so results are kept per reference file."""
+
+    def __init__(self) -> None:
+        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+
+        self.model = ChatterboxMultilingualTTS.from_pretrained(device=_device())
+        self.prepared: dict[str, object] = {}
+
+    def say(self, text: str, language: str, reference: str, out: Path) -> None:
+        import soundfile
+
+        if reference not in self.prepared:
+            self.model.prepare_conditionals(reference)
+            self.prepared[reference] = self.model.conds
+        self.model.conds = self.prepared[reference]
+        audio = self.model.generate(text, language_id=language)
+        soundfile.write(str(out), audio.squeeze(0).numpy(), self.model.sr, "PCM_16")

@@ -58,6 +58,7 @@ class Track(Doc):
     width: int = 0
     height: int = 0
     embedded: bool = True
+    local_stream: int | None = None  # its stream in Manifest.local
 
 
 class Manifest(Doc):
@@ -67,6 +68,10 @@ class Manifest(Doc):
     sidecars: list[str] = []
     duration_s: float = 0.0
     has_attachments: bool = False
+    # A copy of the source's audio and subtitles, so that a source on slow network storage is read
+    # once. Relative to the episode directory. It begins at `local_start_s` of the episode.
+    local: str | None = None
+    local_start_s: float = 0.0
     tracks: list[Track] = []
     plan: list[str] = []
 
@@ -81,11 +86,15 @@ class ProducedTrack(Doc):
 
 
 class TrackUpdate(Doc):
-    """What a pass did to a manifest track. `path`, if set, replaces the media (stream 0)."""
+    """What a pass did to a manifest track. `path`, if set, replaces the media (stream 0).
+
+    `shift_s` moves the track later (or earlier, when negative) without touching its media.
+    """
 
     track_id: str
     disposition: Disposition | None = None
     path: str | None = None
+    shift_s: float | None = None
     sync: SyncReport | None = None
 
 

@@ -13,6 +13,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .media import input_args
+
 
 def _load(path, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
@@ -281,10 +283,10 @@ def _context(kb, config, text, target, season, terms=None):
 
 def _subtitles(track):
     replacement = track.get("replacement")
-    path = replacement or track["path"]
+    source = input_args(replacement or track["path"], track.get("shift_s", 0))
     stream = "0:s:0" if replacement else f"0:{track['index']}"
     data = subprocess.check_output(
-        ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", stream, "-f", "srt", "-"],
+        ["ffmpeg", "-nostdin", "-v", "error", *source, "-map", stream, "-f", "srt", "-"],
         encoding="utf-8",
     )
 
@@ -312,7 +314,9 @@ def _inputs(episode, config):
     subs = [
         t
         for t in tracks
-        if t["type"] == "subtitle" and t.get("disposition") not in {"dropped", "resync-only"}
+        if t["type"] == "subtitle"
+        and not t.get("forced")  # holds only signs and foreign speech
+        and t.get("disposition") not in {"dropped", "resync-only"}
     ]
     bases = {t["language"]: _subtitles(t) for t in subs if t.get("disposition") == "used-as-base"}
     lines = []

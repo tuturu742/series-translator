@@ -1,0 +1,21 @@
+# SeriesDub speech worker: Demucs, Whisper, speaker embeddings, voice activity and Chatterbox.
+# Serves the sync, separate, asr, diarize and tts stages. Built on a public image that already has
+# PyTorch for ROCm on Strix Halo (gfx1151) and Chatterbox; the packages below must not replace its
+# torch, hence --no-deps. Model weights are not included: scripts/fetch-models.sh gets them.
+FROM ghcr.io/devnen/chatterbox-tts-server:sha-915ae28-strixhalo
+
+RUN pip install --no-cache-dir --no-deps \
+        demucs==4.0.1 dora-search==0.1.12 treetable==0.2.5 openunmix==1.3.0 \
+        lameenc==1.8.1 submitit==1.5.2 retrying==1.3.4 cloudpickle==3.1.1 \
+        silero-vad==5.1.2 \
+        speechbrain==1.0.3 hyperpyyaml==1.2.2 ruamel.yaml==0.18.6 sentencepiece==0.2.0 \
+    && apt-get update && apt-get install -y --no-install-recommends espeak-ng \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PYTHONPATH=/app/src HF_HOME=/models/hf TORCH_HOME=/models/torch HF_HUB_OFFLINE=1
+# Compiled GPU kernels; mount /cache from the host to keep them between runs.
+ENV MIOPEN_USER_DB_PATH=/cache/miopen MIOPEN_CUSTOM_CACHE_DIR=/cache/miopen
+RUN mkdir -p /cache/miopen
+WORKDIR /app
+COPY src/seriesdub /app/src/seriesdub
+ENTRYPOINT ["python3", "-m", "seriesdub.entrypoint"]

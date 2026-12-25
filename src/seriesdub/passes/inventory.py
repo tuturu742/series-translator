@@ -69,9 +69,13 @@ def _tracks(
                 or languages.normalize(tags.get("language")),
                 title=title,
                 default=bool(disp.get("default")),
-                forced=bool(disp.get("forced")) or bool(hint and hint.forced),
+                # Many files say it only in the title.
+                forced=bool(disp.get("forced"))
+                or bool(hint and hint.forced)
+                or (kind == "subtitle" and "forced" in title.lower()),
                 hearing_impaired=bool(disp.get("hearing_impaired"))
-                or bool(hint and hint.hearing_impaired),
+                or bool(hint and hint.hearing_impaired)
+                or (kind == "subtitle" and "sdh" in title.lower()),
                 channels=s.get("channels", 0),
                 width=s.get("width", 0),
                 height=s.get("height", 0),
@@ -102,6 +106,36 @@ def _mark_original(tracks: list[Track], source_lang: str) -> list[Flag]:
     found = ", ".join(sorted({t.language or "?" for t in audio}))
     msg = f"no {source_lang} audio; found only {found}"
     return [Flag(kind="no_source_audio", message=msg, severity="error")]
+
+
+def _copy_tracks(ctx: PassContext, manifest: Manifest) -> None:
+    """Put the source's audio and subtitles into one local file, unless it is there already."""
+    tracks = [t for t in manifest.tracks if t.embedded and t.kind != "video"]
+    if not tracks:
+        return
+    name = hash_json([manifest.fingerprint, [t.stream for t in tracks]])[:16]
+    out = ctx.work / f"tracks-{name}.mka"
+    if not out.exists():
+        for old in ctx.work.glob("tracks-*.mka"):
+            old.unlink()
+        args = ["-i", manifest.source]
+        for n, t in enumerate(tracks):
+            convert = t.kind == "subtitle" and t.codec not in media.COPY_SUBTITLES
+            codec = "srt" if convert else "flac" if t.codec.startswith("pcm_") else "copy"
+            args += ["-map", f"0:{t.stream}", f"-c:{n}", codec]
+        tmp = ctx.work / ".tracks.partial.mka"
+        media.ffmpeg(
+            [*args, "-map_chapters", "-1", "-f", "matroska", str(tmp)],
+            manifest.duration_s,
+            lambda fraction: ctx.progress(fraction, "reading the source"),
+            ctx.check_cancel,
+        )
+        tmp.replace(out)
+    manifest.local = ctx.rel(out)
+    # ffmpeg starts every input at zero, so a first sound at 0:05 must be remembered.
+    manifest.local_start_s = float(media.probe(out)["format"].get("start_time") or 0)
+    for n, t in enumerate(tracks):
+        t.local_stream = n
 
 
 def run(ctx: PassContext) -> PassResult:
@@ -156,11 +190,15 @@ def run(ctx: PassContext) -> PassResult:
         has_attachments=any(s.get("codec_type") == "attachment" for s in info["streams"]),
         tracks=tracks,
     )
+    try:
+        _copy_tracks(ctx, manifest)
+    except media.MediaError as e:  # only a matter of speed; the source itself still works
+        ctx.log(f"no local copy of the tracks: {e}")
     manifest.save(ctx.episode.manifest)
     # Paths are left out, so that renaming or moving files does not repeat later passes.
-    content = manifest.model_dump(exclude={"source": True, "sidecars": True, "plan": True})
+    content = manifest.model_dump(exclude={"source", "sidecars", "plan", "local", "local_start_s"})
     for t in content["tracks"]:
-        del t["path"]
+        del t["path"], t["local_stream"]
     source = [prints[0], [t for t in content["tracks"] if t["embedded"]]]
     counts = {k: sum(t.kind == k for t in tracks) for k in ("video", "audio", "subtitle")}
     return PassResult(

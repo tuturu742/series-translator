@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from seriesdub import inbox, languages, passes, templates
+from seriesdub import inbox, languages, passes, speech, templates
 from seriesdub.config import ConfigError, load_global, load_runtimes, load_series
 from seriesdub.db import JobDB
 from seriesdub.lease import GpuLease, LeaseTimeout
@@ -191,3 +191,38 @@ def test_repeated_flags_update_but_stay_resolved(tmp_path):
     (row,) = db.exceptions(include_resolved=True)
     assert (row["kind"], row["severity"]) == ("k", "error")
     db.close()
+
+
+def test_transcript_lines_keep_speakers_apart_and_fit_subtitles():
+    def say(text, start, each=0.3):
+        return [
+            {"text": " " + w, "start": start + i * each, "end": start + (i + 1) * each}
+            for i, w in enumerate(text.split())
+        ]
+
+    long = "one two three four five six seven, eight nine ten " * 3
+    words = say("Hello there.", 0) + say("Hi. Yes.", 0.7) + say(long, 10)
+    out = speech.lines(words, lambda a, b: "A" if a < 0.6 else "B")
+    assert [(x["speaker"], x["text"]) for x in out[:2]] == [
+        ("A", "Hello there."),
+        ("B", "Hi. Yes."),
+    ]
+    assert all(x["end"] - x["start"] <= speech.MAX_LINE_S for x in out)
+    assert all(len(x["text"]) <= speech.MAX_LINE_CHARS for x in out)
+    assert " ".join(x["text"] for x in out[2:]).split() == long.split()
+
+
+def test_whisper_windows_cut_in_silence():
+    windows = speech._windows([(0, 5), (6, 20), (21, 30), (60, 130)])
+    assert windows[:2] == [(0, 20), (21, 30)]
+    assert windows[2:] == [(60, 88), (88, 116), (116, 130)]
+
+
+def test_word_times_leave_out_pauses():
+    words = [
+        {"text": " no.", "start": 1.0, "end": 4.0},
+        {"text": " Why?", "start": 4.0, "end": 5.0},
+    ]
+    a, b = speech.fit_to_speech(words, [(1.2, 1.6), (4.3, 4.9)])
+    assert (a["start"], a["end"]) == pytest.approx((1.15, 1.65))
+    assert (b["start"], b["end"]) == pytest.approx((4.25, 4.95))

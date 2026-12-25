@@ -35,9 +35,8 @@ def run(ctx: PassContext) -> PassResult:
                     "resync-only": "resync-only",
                 }.get(ctx.overrides.tracks.get(track.id), "kept-as-is"),
             )
-            path, index = ctx.media(track)
-            if str(path) != track.path:
-                item.update(replacement=str(path), index=index)
+            path, index, shift = ctx.media(track)
+            item.update(path=str(path), index=index, shift_s=shift)
             tracks.append(item)
         atomic_write_text(
             manifest, json.dumps({"tracks": tracks, "duration": ctx.manifest.duration_s})
@@ -75,7 +74,8 @@ def run(ctx: PassContext) -> PassResult:
                     TrackUpdate(
                         track_id=item["id"],
                         sync=item["sync"],
-                        disposition="resynced" if path else None,
+                        disposition="resynced" if path or item.get("resync_s") else None,
+                        shift_s=item.get("resync_s"),
                         path=ctx.rel(Path(path)) if path else None,
                     )
                 )

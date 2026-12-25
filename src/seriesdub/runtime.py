@@ -120,7 +120,7 @@ class RuntimeConfig:
     fallback_to_local: bool = True
     gpu_arch: str = "gfx1151"
     unified_memory_gb: int = 128
-    ipc_mode: str = "host"
+    ipc_mode: str = "private"
     default_shm_size: str = "16g"
     mount_repo: bool = True
     workers: dict[str, WorkerSpec] = field(default_factory=dict)
@@ -296,7 +296,7 @@ def load_runtimes(path: Path | None = None) -> RuntimeConfig:
     vk_extra = list(vk_cfg.get("extra_args", DEFAULT_VULKAN_EXTRA_ARGS))
     vk_env = {**DEFAULT_VULKAN_ENV, **{str(k): str(v) for k, v in vk_cfg.get("env", {}).items()}}
 
-    ipc_mode = str(rt.get("ipc_mode", "host"))
+    ipc_mode = str(rt.get("ipc_mode", "private"))
     shm_size = str(rt.get("default_shm_size", "16g"))
 
     workers = _default_workers(
@@ -550,7 +550,7 @@ def build_run_command(
         cmd.extend(["--network", worker.network])
     if worker.memory_limit_gb:
         cmd.extend(["--memory", f"{worker.memory_limit_gb}g"])
-    if worker.shm_size:
+    if worker.shm_size and worker.ipc_mode != "host":  # podman refuses the combination
         cmd.extend(["--shm-size", worker.shm_size])
     if worker.ipc_mode:
         cmd.extend(["--ipc", worker.ipc_mode])
