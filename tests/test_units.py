@@ -226,3 +226,42 @@ def test_word_times_leave_out_pauses():
     a, b = speech.fit_to_speech(words, [(1.2, 1.6), (4.3, 4.9)])
     assert (a["start"], a["end"]) == pytest.approx((1.15, 1.65))
     assert (b["start"], b["end"]) == pytest.approx((4.25, 4.95))
+
+
+def test_alike_voices_are_merged_and_others_kept():
+    np = pytest.importorskip("numpy")
+    from seriesdub.speech import _merge_voices
+
+    x = np.array([[1, 0, 0], [0.9, 0.4, 0], [0, 0, 1]], dtype=float)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    labels = _merge_voices(x, np.array([0, 1, 2]))
+    assert labels[0] == labels[1] != labels[2]
+
+
+def _heard(text, step=0.5):
+    return [
+        {"text": " " + w, "start": i * step, "end": (i + 1) * step}
+        for i, w in enumerate(text.split())
+    ]
+
+
+def test_subtitles_correct_misheard_words_and_punctuation():
+    from seriesdub.speech import correct
+
+    words = _heard("The baker locked at the clock Marina was late I know Bought two loaves")
+    cues = [
+        {"start": 0, "end": 3, "text": "(clicks)\nTHE BAKER LOOKED\nAT THE CLOCK."},
+        {"start": 3, "end": 7, "text": "- MARTINA WAS LATE.\n- I KNOW. BOUGHT TWO LOAVES."},
+    ]
+    fixed, replaced = correct(words, cues)
+    text = "".join(w["text"] for w in fixed).strip()
+    assert text == "The baker looked at the clock. Martina was late. I know. Bought two loaves."
+    assert replaced == 2
+    assert [w["start"] for w in fixed] == [w["start"] for w in words]
+
+
+def test_shortened_subtitles_do_not_change_the_transcript():
+    from seriesdub.speech import correct
+
+    words = _heard("Well I really do not think that we should be going there tonight")
+    assert correct(words, [{"start": 0, "end": 6, "text": "We should stay home."}]) == (words, 0)

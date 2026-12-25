@@ -11,7 +11,7 @@ import wave
 from array import array
 from pathlib import Path
 
-from . import speech
+from . import knowledge, speech
 from .media import input_args
 
 # This value of a command setting selects the models in speech.py.
@@ -373,9 +373,9 @@ def sync(series, source, episode, config):
     return {"sync": results, "warnings": warnings}
 
 
-def _transcribe(work, audio, settings, lang):
+def _transcribe(work, audio, settings, lang, cues=None):
     if settings.get("whisperx") == BUILTIN:
-        lines = speech.transcribe(audio, lang)
+        lines = speech.transcribe(audio, lang, cues)
         if not lines:
             raise ValueError("No transcript segments")
         return lines
@@ -443,6 +443,20 @@ def separate(series, source, episode, config):
     return {"language": lang, "demucs": settings.get("demucs", True)}
 
 
+def _spoken_cues(tracks, lang):
+    """People's subtitles in the spoken language, the most complete ones if there are several."""
+    found = [
+        knowledge._subtitles(t)
+        for t in tracks
+        if t["type"] == "subtitle"
+        and t["language"] == lang
+        and not t.get("forced")
+        and t.get("disposition") != "dropped"
+        and t.get("codec") in knowledge._TEXT_SUBTITLES
+    ]
+    return max(found, key=lambda cues: sum(len(c["text"]) for c in cues), default=None)
+
+
 def asr(series, source, episode, config):
     work = episode / "work"
     settings = config.get("audio", {})
@@ -451,7 +465,7 @@ def asr(series, source, episode, config):
     lang = track["language"] if track["language"] != "und" else config["source_lang"]
     if "separate" not in config.get("plan", []):
         separate(series, source, episode, config)
-    lines = _transcribe(work, work / "speech.wav", settings, lang)
+    lines = _transcribe(work, work / "speech.wav", settings, lang, _spoken_cues(tracks, lang))
     bases = {}
     for legacy in tracks:
         if (

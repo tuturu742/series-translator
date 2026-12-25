@@ -43,6 +43,11 @@ devices = ["/dev/kfd", "/dev/dri"]
 mounts = ["/path/to/models:/models:ro", "/path/to/models/cache:/cache"]
 ```
 
+If the episode has text subtitles in the spoken language that follow the speech
+word for word, they correct misheard words, names and punctuation in the
+transcript. Shortened subtitles change nothing. Voices whose average embeddings
+are at least 0.6 alike count as one speaker.
+
 ## Commands
 
 Only accept model commands from trusted configuration. They are executable

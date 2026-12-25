@@ -4,9 +4,12 @@ Nothing here is imported unless a worker is configured to use the built-in model
 and out through soundfile, because recent torchaudio needs another package for files.
 """
 
+import difflib
 import functools
+import itertools
 import json
 import os
+import re
 from pathlib import Path
 
 RATE = 16000
@@ -230,13 +233,82 @@ def lines(words: list[dict], speaker_at) -> list[dict]:
     return out
 
 
-def transcribe(path: Path, language: str) -> list[dict]:
+_NOT_SPOKEN = re.compile(r"<[^>]*>|\{[^}]*\}|\[[^\]]*\]|\([^)]*\)|[♪♫#]")
+_LABEL = re.compile(r"^\s*[-–—]?\s*(?:[A-ZÅÄÖА-ЯЁ][A-ZÅÄÖА-ЯЁ0-9 .']+:)?\s*")
+
+
+def _key(word: str) -> str:
+    return re.sub(r"[^\w]", "", word.lower())
+
+
+def correct(words: list[dict], cues: list[dict]) -> tuple[list[dict], int]:
+    """Fix misheard words, names and punctuation with subtitles in the spoken language.
+
+    Only for subtitles that follow the speech word for word; shortened ones change nothing.
+    Word times are kept. Returns the words and how many of them were replaced.
+    """
+    theirs = []
+    for cue in cues:
+        text = _NOT_SPOKEN.sub(" ", cue["text"])
+        for line in text.splitlines():
+            for token in _LABEL.sub("", line, count=1).split():
+                if _key(token):
+                    theirs.append((token, cue["start"], cue["end"]))
+                elif theirs and token in {"...", "…", "?", "!"}:
+                    theirs[-1] = (theirs[-1][0] + token, *theirs[-1][1:])
+    shouted = sum(t.isupper() for t, _, _ in theirs) > len(theirs) / 2
+    a, b = [_key(w["text"]) for w in words], [_key(t) for t, _, _ in theirs]
+    blocks = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    if sum(i2 - i1 for tag, i1, i2, _, _ in blocks if tag == "equal") < 0.6 * len(words):
+        return words, 0
+
+    def written(token: str, heard: str) -> str:
+        if shouted:
+            token = token.lower()
+            if heard[:1].isupper():
+                token = token[:1].upper() + token[1:]
+        return token
+
+    out, replaced = [], 0
+    for tag, i1, i2, j1, j2 in blocks:
+        mine, other = words[i1:i2], theirs[j1:j2]
+        near = all(s - 2 <= w["start"] <= e + 2 for w in mine for _, s, e in other)
+        if tag == "equal":
+            for w, (token, _, _) in zip(mine, other, strict=True):
+                heard = w["text"].strip()
+                out.append({**w, "text": " " + written(token, heard)})
+        elif tag == "replace" and near and max(len(mine), len(other)) <= 4:
+            start, end = mine[0]["start"], mine[-1]["end"]
+            for n, (token, _, _) in enumerate(other):
+                heard = mine[min(n, len(mine) - 1)]["text"].strip()
+                times = {
+                    "start": start + (end - start) * n / len(other),
+                    "end": start + (end - start) * (n + 1) / len(other),
+                }
+                if len(mine) == len(other):
+                    times = {"start": mine[n]["start"], "end": mine[n]["end"]}
+                out.append({"text": " " + written(token, heard), **times})
+            replaced += len(mine)
+        else:
+            out += mine
+    if shouted:  # lower case came from what was heard, where sentences ended elsewhere
+        for before, w in itertools.pairwise(out):
+            if before["text"].rstrip('"').endswith((".", "?", "!")):
+                text = w["text"].lstrip()
+                w["text"] = " " + text[:1].upper() + text[1:]
+    return out, replaced
+
+
+def transcribe(path: Path, language: str, cues: list[dict] | None = None) -> list[dict]:
     """Lines of {start, end, text, speaker}; speakers are numbered within this file."""
     audio = _load(path)
     speech = voice_activity(path)
     if not speech:
         return []
     words = fit_to_speech(_words(audio, speech, language), speech)
+    if cues:
+        words, replaced = correct(words, cues)
+        print(f"{replaced} words corrected with subtitles", flush=True)
     return lines(words, _speakers(audio, speech))
 
 
@@ -282,7 +354,7 @@ def embedding(path: Path) -> list[float]:
     return (mean / np.linalg.norm(mean)).tolist()
 
 
-def _speakers(audio, speech, size: float = 1.5, step: float = 0.75, distance: float = 0.62):
+def _speakers(audio, speech, size=1.5, step=0.75, distance=0.62, margin=0.1):
     """Cluster short windows of speech by voice; returns a function naming who speaks when."""
     import numpy as np
     from sklearn.cluster import AgglomerativeClustering
@@ -301,6 +373,8 @@ def _speakers(audio, speech, size: float = 1.5, step: float = 0.75, distance: fl
     labels = AgglomerativeClustering(
         n_clusters=None, distance_threshold=distance, metric="cosine", linkage="average"
     ).fit_predict(x)
+    # Clustering splits a voice that is sometimes loud, tired or on the phone.
+    labels = _merge_voices(x, labels)
     # A voice heard for only a few seconds is usually a shout or noise from someone known.
     ids, counts = np.unique(labels, return_counts=True)
     large = [i for i, c in zip(ids, counts) if c * step >= 6] or [ids[counts.argmax()]]  # noqa: B905
@@ -313,9 +387,36 @@ def _speakers(audio, speech, size: float = 1.5, step: float = 0.75, distance: fl
         inside = names[(mid >= start) & (mid <= end)]
         if not len(inside):
             inside = names[[np.abs(mid - (start + end) / 2).argmin()]]
-        return f"SPEAKER_{np.bincount(inside).argmax():02d}"
+        usual = np.bincount(inside).argmax()
+        # In a quick exchange the windows cover several people, so ask the line itself too. It is
+        # often short and unsure, hence the margin.
+        starts = np.arange(start, max(start, end - size) + 1e-6, step)
+        own = [audio[int(s * RATE) : int(min(s + size, end) * RATE)] for s in starts]
+        own = [np.resize(clip, n) for clip in own if len(clip) >= 0.3 * RATE]
+        if own:
+            scores = _embed(own).mean(axis=0) @ centers.T
+            if scores.max() - scores[usual] > margin:
+                usual = scores.argmax()
+        return f"SPEAKER_{usual:02d}"
 
     return speaker_at
+
+
+def _merge_voices(x, labels, alike: float = 0.6):
+    """Join the most similar pair of clusters until no two averages are `alike`."""
+    import numpy as np
+
+    labels = labels.copy()
+    while len(ids := np.unique(labels)) > 1:
+        centers = np.stack([x[labels == i].mean(axis=0) for i in ids])
+        centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+        scores = centers @ centers.T
+        np.fill_diagonal(scores, -1)
+        a, b = divmod(int(scores.argmax()), len(ids))
+        if scores[a, b] < alike:
+            break
+        labels[labels == ids[b]] = ids[a]
+    return labels
 
 
 # --- voice cloning --------------------------------------------------------------------------
@@ -325,8 +426,11 @@ class Voice:
     """Chatterbox. Preparing a reference is slow, so results are kept per reference file."""
 
     def __init__(self) -> None:
+        from chatterbox.models.tokenizers import tokenizer
         from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 
+        # It would download a word splitter that only Chinese needs.
+        tokenizer.ChineseCangjieConverter._init_segmenter = lambda self: None
         self.model = ChatterboxMultilingualTTS.from_pretrained(device=_device())
         self.prepared: dict[str, object] = {}
 
