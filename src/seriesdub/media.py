@@ -41,6 +41,30 @@ def duration(info: dict[str, Any]) -> float:
         return 0.0
 
 
+def packet_counts(path: Path, kind: str) -> list[int]:
+    """Packets in each stream of a kind ("s", "a"). Reads the whole file."""
+    p = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            kind,
+            "-count_packets",
+            "-show_entries",
+            "stream=nb_read_packets",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        raise MediaError(f"cannot read {path.name}: {p.stderr.strip()[-500:]}")
+    return [int(s.get("nb_read_packets", 0)) for s in json.loads(p.stdout)["streams"]]
+
+
 def input_args(path: Path | str, shift_s: float = 0.0) -> list[str]:
     """Open a file so that it plays `shift_s` later, or earlier when negative."""
     if shift_s > 0:

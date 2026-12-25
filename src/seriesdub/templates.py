@@ -39,6 +39,9 @@ overwrite_existing_dub = false
 max_tts_tempo_stretch = 1.15
 duck_accompaniment = true
 
+[subtitle_policy]
+overwrite_existing = false           # true: translate even where the file has subtitles
+
 [mux]
 dub_codec = "aac"                    # "aac" | "libopus" | "eac3" | "flac"
 dub_bitrate = "192k"
@@ -66,6 +69,9 @@ refresh_s = 1.0
 
 RUNTIMES = """\
 # One table per worker; the command line of `seriesdub.entrypoint` is appended.
+#
+# [llm_server]                       # started for the translation pass, stopped after it
+# model = "/models/translator.gguf"  # without this section, [llm] endpoint is used
 #
 # [workers.tts_worker]
 # kind = "container"                 # or "command" for a local virtual environment

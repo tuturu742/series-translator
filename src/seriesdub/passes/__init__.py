@@ -35,6 +35,7 @@ class PassSpec:
     gpu: bool = False
     config: tuple[str, ...] = ()  # series.toml sections that change its result
     overrides: bool = False  # forced track dispositions change its result
+    toggles: tuple[str, ...] = ()  # other switches in [passes] that change its result
     source_only: bool = False  # reads only the source file: a new sidecar does not repeat it
 
 
@@ -51,7 +52,8 @@ CHAIN: tuple[PassSpec, ...] = (
     PassSpec("wiki_index", "wiki_enrichment", config=("wiki",)),
     PassSpec("translate", "translate_subs", needs=("inventory",),
              uses=("sync", "asr", "diarize", "wiki_index"), gpu=True,
-             config=("series", "wiki", "llm"), overrides=True),
+             config=("series", "wiki", "llm", "audio_policy", "subtitle_policy"),
+             toggles=("dub_tts",), overrides=True),
     PassSpec("tts", "dub_tts", needs=("translate",), uses=("sync", "separate", "asr", "diarize"),
              gpu=True, config=("series", "audio_policy", "audio")),
     PassSpec("mux", "mux_mkv", needs=("inventory",),

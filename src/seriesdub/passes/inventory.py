@@ -138,6 +138,24 @@ def _copy_tracks(ctx: PassContext, manifest: Manifest) -> None:
         t.local_stream = n
 
 
+def _drop_empty_subtitles(ctx: PassContext, manifest: Manifest) -> list[Flag]:
+    """Some files carry subtitle tracks without a single line, which would count as subtitles."""
+    subs = [t for t in manifest.tracks if t.kind == "subtitle" and t.local_stream is not None]
+    if not manifest.local or not subs:
+        return []
+    counts = media.packet_counts(ctx.abs(manifest.local), "s")
+    empty = [t for t, n in zip(subs, counts, strict=True) if n == 0]
+    manifest.tracks = [t for t in manifest.tracks if t not in empty]
+    return [
+        Flag(
+            kind="empty_subtitles",
+            message=f"ignored {t.id}: {languages.display(t.language)} subtitles without any lines",
+            severity="info",
+        )
+        for t in empty
+    ]
+
+
 def run(ctx: PassContext) -> PassResult:
     src = ctx.inputs.source
     try:
@@ -192,6 +210,7 @@ def run(ctx: PassContext) -> PassResult:
     )
     try:
         _copy_tracks(ctx, manifest)
+        flags += _drop_empty_subtitles(ctx, manifest)
     except media.MediaError as e:  # only a matter of speed; the source itself still works
         ctx.log(f"no local copy of the tracks: {e}")
     manifest.save(ctx.episode.manifest)

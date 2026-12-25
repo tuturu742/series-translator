@@ -36,7 +36,8 @@ class SyncReport(Doc):
     offset_ms: float = 0.0
     drift_ppm: float = 0.0
     confidence: float = 0.0  # 0..1
-    method: str = ""  # e.g. "constant", "linear", "piecewise"
+    method: str = ""  # "linear", "constant" or "piecewise"
+    pieces: list[tuple[float, float]] = []  # piecewise: (from this second, offset in seconds)
 
 
 class Track(Doc):

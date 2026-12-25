@@ -71,6 +71,10 @@ class AudioPolicy(_Section):
     duck_accompaniment: bool = True
 
 
+class SubtitlePolicy(_Section):
+    overwrite_existing: bool = False  # True: also make new ones where the file already has some
+
+
 class MuxConfig(_Section):
     dub_codec: Literal["aac", "libopus", "eac3", "flac"] = "aac"
     dub_bitrate: str = "192k"
@@ -102,6 +106,7 @@ class SeriesConfig(_Section):
     wiki: WikiConfig = WikiConfig()
     video_clean: VideoCleanConfig = VideoCleanConfig()
     audio_policy: AudioPolicy = AudioPolicy()
+    subtitle_policy: SubtitlePolicy = SubtitlePolicy()
     mux: MuxConfig = MuxConfig()
 
     @model_validator(mode="after")
@@ -172,7 +177,19 @@ class WorkerRuntime(_Section):
         return self
 
 
+class LlmServer(_Section):
+    """Start llama.cpp for the translation pass. Without this section, llm.endpoint is used."""
+
+    model: str  # path of the .gguf file; the first one of a split model
+    image: str = "ghcr.io/ggml-org/llama.cpp:server-vulkan"
+    devices: list[str] = ["/dev/dri"]
+    context: int = Field(16384, ge=2048)
+    extra_args: list[str] = []
+    start_timeout_s: float = Field(600, gt=0)
+
+
 class RuntimesConfig(_Section):
+    llm_server: LlmServer | None = None
     workers: dict[str, WorkerRuntime] = {}
 
 

@@ -4,12 +4,36 @@ import json
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
-from .. import runtime
+from .. import knowledge, llm_server, runtime
 from ..models import Flag, PassResult, ProducedTrack, TrackUpdate
 from ..util import atomic_write_text
 from . import PassContext, PassError
 
 VERSION = 1
+
+
+def _call(ctx: PassContext, profile: dict) -> dict:
+    settings = runtime.load_runtimes(ctx.series.dir.parents[1] / "config/runtimes.toml")
+    try:
+        return runtime.run_stage_in_worker(
+            ctx.spec.name,
+            ctx.series.dir,
+            ctx.inputs.source,
+            ctx.episode.dir,
+            profile,
+            runtimes=settings,
+            check_cancel=ctx.check_cancel,
+            lease_fd=ctx.lease_fd,
+            progress=ctx.progress,
+            log=ctx.log,
+            extra_inputs=ctx.inputs.sidecars,
+        )
+    except runtime.WorkerExecutionError as exc:
+        raise PassError(str(exc), retryable=exc.retryable) from exc
+    except HTTPError as exc:
+        raise PassError(str(exc), retryable=500 <= exc.code < 600) from exc
+    except (URLError, ConnectionError, TimeoutError) as exc:
+        raise PassError(str(exc), retryable=True) from exc
 
 
 def run(ctx: PassContext) -> PassResult:
@@ -41,27 +65,16 @@ def run(ctx: PassContext) -> PassResult:
         atomic_write_text(
             manifest, json.dumps({"tracks": tracks, "duration": ctx.manifest.duration_s})
         )
-    settings = runtime.load_runtimes(ctx.series.dir.parents[1] / "config/runtimes.toml")
-    try:
-        report = runtime.run_stage_in_worker(
-            name,
-            ctx.series.dir,
-            ctx.inputs.source,
-            ep.dir,
-            profile,
-            runtimes=settings,
-            check_cancel=ctx.check_cancel,
-            lease_fd=ctx.lease_fd,
-            progress=ctx.progress,
-            log=ctx.log,
-            extra_inputs=ctx.inputs.sidecars,
-        )
-    except runtime.WorkerExecutionError as exc:
-        raise PassError(str(exc), retryable=exc.retryable) from exc
-    except HTTPError as exc:
-        raise PassError(str(exc), retryable=500 <= exc.code < 600) from exc
-    except (URLError, ConnectionError, TimeoutError) as exc:
-        raise PassError(str(exc), retryable=True) from exc
+    server = ctx.runtimes.llm_server
+    if name == "translate" and server and any(knowledge.wanted(tracks, profile)):
+        try:
+            with llm_server.running(server, ctx.check_cancel) as endpoint:
+                profile["llm"].update(endpoint=endpoint, model=Path(server.model).stem)
+                report = _call(ctx, profile)
+        except llm_server.ServerError as exc:
+            raise PassError(str(exc)) from exc
+    else:
+        report = _call(ctx, profile)
     result = PassResult(metrics=report)
     for warning in report.get("warnings", []):
         fields = warning if isinstance(warning, dict) else {"message": str(warning)}
@@ -92,6 +105,7 @@ def run(ctx: PassContext) -> PassResult:
     if name == "translate":
         for lang in report["targets"]:
             result.outputs[lang] = f"work/{lang}.json"
+        for lang in report["subtitles"]:
             result.tracks.append(
                 ProducedTrack(kind="subtitle", language=lang, path=f"work/generated/{lang}.srt")
             )

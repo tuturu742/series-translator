@@ -132,6 +132,19 @@ def test_repaired_track_replaces_its_media(orch, series, fake):
     assert [s["codec_name"] for s in out] == ["h264", "aac", "flac"]
 
 
+def test_subtitles_without_lines_are_not_subtitles(orch, series):
+    clip = make_video(series.inbox / "x.tmp.mkv", srt="Hi")
+    header = series.inbox / "empty.tmpass"
+    header.write_text("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Start, End, Text\n")
+    ffmpeg("-i", clip, "-f", "ass", "-i", header, "-map", 0, "-map", 1, "-c", "copy",
+           "-metadata:s:s:1", "language=rus", series.inbox / "S01E01.mkv")  # fmt: skip
+    clip.unlink()
+    header.unlink()
+    assert orch.run_once() == {"show/S01E01": "done"}
+    assert [s[1] for s in streams(series) if s[0] == "subtitle"] == ["eng"]
+    assert "Русский" in orch.db.exceptions()[0]["message"]
+
+
 def beep_at(path, stream) -> float:
     """Second at which the beep starts in an audio stream, on the file's own clock."""
     out = subprocess.run(

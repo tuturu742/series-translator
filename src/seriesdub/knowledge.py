@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory
 
 from .media import input_args
 
+_ENGLISH_NAMES = {"en": "English", "ru": "Russian", "sv": "Swedish"}
+
 
 def _load(path, default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
@@ -309,6 +311,26 @@ def _subtitles(track):
     return result
 
 
+_TEXT_SUBTITLES = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text"}
+
+
+def wanted(tracks, config):
+    """Target languages that need a speech script, and those that need subtitles."""
+
+    def missing(kind, overwrite):
+        have = {
+            t["language"]
+            for t in tracks
+            if t["type"] == kind and not t.get("forced") and t.get("disposition") != "dropped"
+        }
+        return {lang for lang in config["target_langs"] if overwrite or lang not in have}
+
+    dubs = missing("audio", config.get("audio_policy", {}).get("overwrite_existing_dub"))
+    if not config.get("passes", {}).get("dub_tts", True):
+        dubs = set()
+    return dubs, missing("subtitle", config.get("subtitle_policy", {}).get("overwrite_existing"))
+
+
 def _inputs(episode, config):
     tracks = _load(episode / config.get("_manifest", "manifest.json"), {}).get("tracks", [])
     subs = [
@@ -319,6 +341,9 @@ def _inputs(episode, config):
         and t.get("disposition") not in {"dropped", "resync-only"}
     ]
     bases = {t["language"]: _subtitles(t) for t in subs if t.get("disposition") == "used-as-base"}
+    for t in subs:  # people's translations are the best reference there is
+        if t["language"] in config["target_langs"] and t.get("codec") in _TEXT_SUBTITLES:
+            bases.setdefault(t["language"], _subtitles(t))
     lines = []
     if "asr" in config.get("plan", ["asr"]):
         lines = _load(episode / "work/transcript.json", [])
@@ -330,14 +355,7 @@ def _inputs(episode, config):
                 lines = bases[lang]
                 break
             for t in subs:
-                if t["language"] == lang and t.get("codec") in {
-                    "subrip",
-                    "srt",
-                    "ass",
-                    "ssa",
-                    "webvtt",
-                    "mov_text",
-                }:
+                if t["language"] == lang and t.get("codec") in _TEXT_SUBTITLES:
                     lines = _subtitles(t)
                     if lines:
                         break
@@ -359,7 +377,9 @@ def _chat(settings, instruction, payload):
     body = dict(
         model=settings.get("model", "local"),
         temperature=0,
-        response_format={"type": "json_object"},
+        response_format=_schema(instruction, len(payload["lines"])),
+        # A model can get stuck in a loop. Without a limit that lasts until the timeout.
+        max_tokens=400 + 120 * len(payload["lines"]) * len(_FIELDS[instruction]),
         messages=[
             {
                 "role": "system",
@@ -396,17 +416,36 @@ def _stamp(seconds):
     return f"{minutes // 60:02}:{minutes % 60:02}:{rem // 1000:02},{rem % 1000:03}"
 
 
-_DRAFT = 'Translate into target language. Return {"draft":["..."]} with one translation per line.'
-_POLISH = (
-    "Polish translations for subtitles and speech fitting each "
-    'duration in seconds. Return {"subtitles":["..."],"speech":["..."],'
-    '"terms":{"source name":"translated name"}} with one subtitle and '
-    "one speech string per input line."
+_DRAFT = (
+    "Translate the dialogue of a series into the target language, line by line. Write what a "
+    "native speaker would say in that situation, not a literal rendering. Keep tone, names and "
+    "the choice between formal and informal address consistent with the previous lines. "
+    'Return {"draft":["..."]} with exactly one translation per input line.'
 )
+_POLISH = (
+    "Correct the draft where it is wrong, stiff or inconsistent, and keep what is good. Return "
+    '{"subtitles":["..."],"speech":["..."],"terms":{"source name":"translated name"}} with '
+    "exactly one subtitle and one speech string per input line. Speech is what an actor says in "
+    "the line's time from start to end: the same as the subtitle unless that is too long to say, "
+    "and with numbers and abbreviations written out as words. Terms lists only names of people, "
+    "places and organisations that occur in the lines."
+)
+_FIELDS = {_DRAFT: ("draft",), _POLISH: ("subtitles", "speech")}
 
 
-def _validated_chat(settings, instruction, payload, fields):
+def _schema(instruction, size):
+    """Makes the server itself produce the right number of lines."""
+    lines = {"type": "array", "items": {"type": "string"}, "minItems": size, "maxItems": size}
+    properties = {field: lines for field in _FIELDS[instruction]}
+    if instruction == _POLISH:
+        properties["terms"] = {"type": "object", "additionalProperties": {"type": "string"}}
+    schema = {"type": "object", "properties": properties, "required": list(properties)}
+    return {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}}
+
+
+def _validated_chat(settings, instruction, payload):
     """Retry a malformed model response once. Network errors belong to the orchestrator."""
+    fields = _FIELDS[instruction]
     for attempt in range(2):
         try:
             response = _chat(settings, instruction, payload)
@@ -426,15 +465,14 @@ def _validated_chat(settings, instruction, payload, fields):
 def _translate_batch(cache, settings, payload):
     """Checkpoint both successful leaves and split decisions for interrupted episodes."""
     rows = payload["lines"]
-    inputs = json.dumps([_DRAFT, _POLISH, settings, payload], sort_keys=True)
+    # The model decides the answer; its address may change from run to run.
+    inputs = json.dumps([_DRAFT, _POLISH, settings.get("model"), payload], sort_keys=True)
     path = cache / (hashlib.sha256(inputs.encode()).hexdigest() + ".json")
     result = _load(path, None)
     if result is None:
         try:
-            draft = _validated_chat(settings, _DRAFT, payload, ("draft",))
-            result = _validated_chat(
-                settings, _POLISH, {**payload, **draft}, ("subtitles", "speech")
-            )
+            draft = _validated_chat(settings, _DRAFT, payload)
+            result = _validated_chat(settings, _POLISH, {**payload, **draft})
         except _InvalidReply:
             if len(rows) == 1:
                 raise
@@ -451,6 +489,10 @@ def _translate_batch(cache, settings, payload):
 def translate(series, source, episode, config):
     kb = series / "kb"
     settings = config.get("llm", {})
+    manifest = _load(episode / config.get("_manifest", "manifest.json"), {})
+    dubs, subtitles = wanted(manifest.get("tracks", []), config)
+    if not dubs | subtitles:
+        return dict(lines=0, targets=[], subtitles=[], conflicts=0, warnings=[])
     lines, bases = _inputs(episode, config)
     work = episode / "work"
     generated = work / "generated"
@@ -465,9 +507,11 @@ def translate(series, source, episode, config):
     proposals, warnings = [], []
     terms = _load(kb / "glossary.json", {"terms": []})["terms"]
     for target in config["target_langs"]:
+        if target not in dubs | subtitles:
+            continue
         if target not in ("en", "ru", "sv"):
             raise ValueError(f"Unknown language {target}")
-        script, cues = [], []
+        script, cues, translated = [], [], []
         for start in range(0, len(lines), size):
             batch = lines[start : start + size]
             text = "\n".join(line["text"] for line in batch)
@@ -484,8 +528,11 @@ def translate(series, source, episode, config):
                 if lang in {target, config["source_lang"]}
             }
             payload = dict(
-                source=config["source_lang"],
-                target=target,
+                source=_ENGLISH_NAMES[config["source_lang"]],
+                target=_ENGLISH_NAMES[target],
+                previous=[
+                    {"text": row["text"], "translation": sub} for row, sub in translated[-8:]
+                ],
                 lines=batch,
                 context=context,
                 references=references,
@@ -495,6 +542,7 @@ def translate(series, source, episode, config):
                     rows, final["subtitles"], final["speech"], strict=True
                 ):
                     script.append(dict(line, text=spoken))
+                    translated.append((line, sub))
                     cues.append(
                         f"{len(script)}\n{_stamp(line['start'])} --> "
                         f"{_stamp(line['end'])}\n{sub}\n\n"
@@ -516,5 +564,9 @@ def translate(series, source, episode, config):
     if conflicts:
         warnings.append(f"{conflicts} terminology conflicts recorded in pending_terms.json")
     return dict(
-        lines=len(lines), targets=config["target_langs"], conflicts=conflicts, warnings=warnings
+        lines=len(lines),
+        targets=[x for x in config["target_langs"] if x in dubs | subtitles],
+        subtitles=[x for x in config["target_langs"] if x in subtitles],
+        conflicts=conflicts,
+        warnings=warnings,
     )

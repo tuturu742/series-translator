@@ -1,3 +1,4 @@
+import io
 import json
 import shutil
 import tempfile
@@ -52,6 +53,33 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(k.wiki_index(*self.args)["conflicts"], 0)
         self.assertEqual(k._load(self.kb / "glossary.json", {})["terms"], [term])
         self.assertEqual(k._load(self.kb / "pending_terms.json", [])[0]["proposed"], "Vans")
+
+    def test_only_missing_languages_are_wanted(self):
+        def track(kind, lang, **more):
+            return dict(type=kind, language=lang, **more)
+
+        tracks = [
+            track("audio", "en"),
+            track("audio", "ru"),
+            track("subtitle", "ru"),
+            track("subtitle", "sv", forced=True),
+        ]
+        config = dict(target_langs=["ru", "sv"])
+        self.assertEqual(k.wanted(tracks, config), ({"sv"}, {"sv"}))
+        config["passes"] = {"dub_tts": False}
+        self.assertEqual(k.wanted(tracks, config), (set(), {"sv"}))
+        config["subtitle_policy"] = {"overwrite_existing": True}
+        self.assertEqual(k.wanted(tracks, config), (set(), {"ru", "sv"}))
+
+    def test_replies_are_bounded_and_have_one_string_per_line(self):
+        reply = {"choices": [{"message": {"content": '{"draft": ["a", "b"]}'}}]}
+        with patch.object(k.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value = io.BytesIO(json.dumps(reply).encode())
+            k._chat({}, k._DRAFT, {"lines": [1, 2]})
+        body = json.loads(urlopen.call_args[0][0].data)
+        self.assertLess(body["max_tokens"], 1000)
+        draft = body["response_format"]["json_schema"]["schema"]["properties"]["draft"]
+        self.assertEqual((draft["minItems"], draft["maxItems"]), (2, 2))
 
     @patch.object(k, "_chat")
     def test_translation(self, chat):

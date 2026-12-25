@@ -248,7 +248,8 @@ class _EpisodeRun:
         if spec.source_only:
             upstream["inventory"] = self.state.passes["inventory"].result.metrics["source"]
         overrides = self.overrides.model_dump() if spec.overrides else None
-        return hash_json([version, config, upstream, overrides])
+        toggles = {t: getattr(self.config.passes, t) for t in spec.toggles}
+        return hash_json([version, config, upstream, overrides, toggles])
 
     def run_pass(self, spec: PassSpec, force: bool) -> None:
         module = passes.load(spec.name)

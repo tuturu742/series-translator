@@ -127,7 +127,95 @@ def _fit(reference, candidate, radius):
     return offset, 1 + slope, statistics.median(p[2] for p in points)
 
 
+def _fit_pieces(reference, cues, radius, jump=3 * HZ, step=0.5 * HZ, shortest=60 * HZ):
+    """Offsets for subtitles made for another cut: [(first cue, offset, correlation)] in order.
+
+    Breaks that were cut differently move everything after them. Each cue scores every offset by
+    how well it covers speech there, and the best path through all cues is taken. A jump costs as
+    much as `jump` steps of perfect agreement and a move to a neighbouring offset costs `step`,
+    so only offsets that hold for a while pay off. `cues` are sorted (start, end) pairs.
+    """
+    if not cues:
+        return []
+    ends = [b[0] for b in cues[1:]] + [cues[-1][1]]
+    # A cue stands for itself and the silence after it, but not for a whole long scene.
+    spans = [(a, min(max(b, end), a + 10 * HZ)) for (a, b), end in zip(cues, ends, strict=True)]
+    size = reference.bit_length()
+    p = reference.bit_count() / max(1, size)
+    q = sum(b - a for a, b in cues) / max(1, sum(b - a for a, b in spans))
+    lags = range(-radius, radius + 1)
+    total = [0.0] * len(lags)
+    came = []
+    for (a, b), (_, end) in zip(cues, spans, strict=True):
+        width, talk = end - a, min(b, end) - a
+        mask, talking = (1 << width) - 1, (1 << talk) - 1
+        best = max(total)
+        source = total.index(best)
+        now, back = [], []
+        for i, lag in enumerate(lags):
+            value, origin = total[i], i
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(total) and total[j] - step > value:
+                    value, origin = total[j] - step, j
+            if best - jump > value:
+                value, origin = best - jump, source
+            at = a + lag
+            x = (reference >> at if at >= 0 else reference << -at) & mask
+            # Covariance of "speech" and "subtitle shown", summed over the span.
+            value += (x & talking).bit_count() - p * talk - q * x.bit_count() + p * q * width
+            now.append(value)
+            back.append(origin)
+        total = now
+        came.append(back)
+    state = total.index(max(total))
+    path = []
+    for back in reversed(came):
+        path.append(state)
+        state = back[state]
+    path.reverse()
+
+    def correlation(first, last, lag):
+        n = x1 = y1 = both = 0
+        for (a, b), (_, end) in zip(cues[first:last], spans[first:last], strict=True):
+            at, width, talk = a + lag, end - a, min(b, end) - a
+            x = (reference >> at if at >= 0 else reference << -at) & ((1 << width) - 1)
+            n, x1, y1 = n + width, x1 + x.bit_count(), y1 + talk
+            both += (x & ((1 << talk) - 1)).bit_count()
+        spread = math.sqrt(x1 * y1 * (n - x1) * (n - y1))
+        return (n * both - x1 * y1) / spread if spread else 0.0
+
+    # Neighbouring offsets belong to one piece; it gets their median.
+    starts = [0] + [i for i in range(1, len(path)) if abs(path[i] - path[i - 1]) > 1]
+    pieces = [
+        [first, last, round(statistics.median(path[first:last])) - radius]
+        for first, last in zip(starts, [*starts[1:], len(path)], strict=True)
+    ]
+    # Nobody cuts twice within a minute: a short piece is chance, so a neighbour takes it over.
+    while len(pieces) > 1:
+        lengths = [cues[last - 1][1] - cues[first][0] for first, last, _ in pieces]
+        i = lengths.index(min(lengths))
+        if lengths[i] >= shortest:
+            break
+        first, last, _ = pieces[i]
+        near = [j for j in (i - 1, i + 1) if 0 <= j < len(pieces)]
+        j = max(near, key=lambda j: correlation(first, last, pieces[j][2]))
+        pieces[j][0], pieces[j][1] = min(first, pieces[j][0]), max(last, pieces[j][1])
+        del pieces[i]
+    return [(first, lag, correlation(first, last, lag)) for first, last, lag in pieces]
+
+
 _TIME = re.compile(r"(\d+):(\d\d):(\d\d)([,.])(\d{2,3})")
+
+
+def _pieces(reference, cues):
+    """Pieces as [(start, offset)] in seconds, and the correlation over all of them."""
+    found = _fit_pieces(reference, cues, HZ * 60)
+    if not found:
+        return [], 0
+    ends = [first for first, _, _ in found[1:]] + [len(cues)]
+    weight = [end - first for (first, _, _), end in zip(found, ends, strict=True)]
+    confidence = sum(w * c for w, (_, _, c) in zip(weight, found, strict=True)) / len(cues)
+    return [(cues[first][0] / HZ, lag / HZ) for first, lag, _ in found], confidence
 
 
 def _seconds(m):
@@ -135,16 +223,37 @@ def _seconds(m):
     return int(h) * 3600 + int(minute) * 60 + int(s) + float("0." + fraction)
 
 
-def _anchors(text):
-    bits = 0
+def _cues(text):
+    out = []
     for line in text.splitlines():
         if "-->" in line or line.startswith("Dialogue:"):
             pair = list(_TIME.finditer(line))
             if len(pair) >= 2:
                 a, b = [round(_seconds(m) * HZ) for m in pair[:2]]
                 if a < b <= 86400 * HZ:
-                    bits |= ((1 << (b - a)) - 1) << a
+                    out.append((a, b))
+    return sorted(out)
+
+
+def _anchors(text):
+    bits = 0
+    for a, b in _cues(text):
+        bits |= ((1 << (b - a)) - 1) << a
     return bits
+
+
+def _shift_pieces(text, pieces):
+    """Move every cue by the offset of its piece. pieces: [(start in seconds, offset)]."""
+    out = []
+    for line in text.splitlines(True):
+        first = _TIME.search(line)
+        if first and ("-->" in line or line.startswith("Dialogue:")):
+            start = _seconds(first)
+            # Times were rounded to steps when the pieces were found.
+            offset = [o for s, o in pieces if s <= start + 1 / HZ] or [pieces[0][1]]
+            line = _shift(line, offset[-1], 1)
+        out.append(line)
+    return "".join(out)
 
 
 def _shift(text, offset, scale):
@@ -206,7 +315,28 @@ def sync(series, source, episode, config):
                 reference = _activity(original)
             against = reference
         offset, scale, confidence = _fit(against, candidate, HZ * 30)
+        if text is not None and confidence < 0.25:
+            pieces, confidence = _pieces(against, _cues(text))
+            if confidence >= 0.25:
+                track["sync"] = results[key] = dict(
+                    offset_ms=round(pieces[0][1] * 1000),
+                    confidence=round(confidence, 3),
+                    method="piecewise" if len(pieces) > 1 else "constant",
+                    pieces=pieces if len(pieces) > 1 else [],
+                )
+                if any(abs(offset) >= TOLERANCE_S for _, offset in pieces):
+                    out = episode / "work" / f"sync-{key}.{ext}"
+                    out.write_text(_shift_pieces(text, pieces))
+                    track["replacement"] = str(out.resolve())
+                    if track["disposition"] == "kept-as-is":
+                        track["disposition"] = "resynced"
+                if len(pieces) > 1:
+                    found = f"{len(pieces)} parts, {pieces[0][1]:+.1f} to {pieces[-1][1]:+.1f} s"
+                    message = f"Track {key} was made for another cut; realigned in {found}"
+                    warnings.append(dict(kind="recut", severity="info", message=message))
+                continue
         track["sync"] = results[key] = dict(
+            method="linear",
             offset_ms=round(offset * 1000),
             drift_ppm=round((scale - 1) * 1e6),
             confidence=round(confidence, 3),

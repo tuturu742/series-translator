@@ -121,6 +121,37 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         self.assertEqual(report["generated"], ["sv"])
         self.assertIn("espeak-ng", report["warnings"][0]["message"])
 
+    def test_subtitles_for_another_cut_are_realigned_piece_by_piece(self):
+        rng = random.Random(1)
+        hz = audio.HZ
+        speech, at = [], 2 * hz
+        while at < 1500 * hz:
+            length = rng.randint(hz // 2, 4 * hz)
+            speech.append((at, at + length))
+            at += length + rng.randint(hz // 4, 6 * hz)
+        reference = 0
+        for a, b in speech:
+            if rng.random() < 0.9:  # the detector misses some speech
+                reference |= ((1 << (b - a)) - 1) << a
+        moves = [(0, 0.8), (500, -5.0), (1000, -11.2)]
+        lag = [next(m for t, m in reversed(moves) if a >= t * hz) for a, _ in speech]
+        cues = [
+            (a + round(m * hz) + rng.randint(-3, 3), b + round(m * hz))
+            for (a, b), m in zip(speech, lag, strict=True)
+            if a + m * hz > 0
+        ]
+        pieces, confidence = audio._pieces(reference, cues)
+        self.assertGreater(confidence, 0.5)
+        for (start, offset), (moved_at, move) in zip(pieces, moves, strict=True):
+            self.assertAlmostEqual(offset, -move, delta=0.1)
+            self.assertAlmostEqual(start, moved_at + move, delta=12)
+
+    def test_pieces_move_each_cue_once(self):
+        text = "1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:01:00,000 --> 00:01:01,500\nB\n"
+        moved = audio._shift_pieces(text, [(1.0, 0.5), (60.0, -4.0)])
+        self.assertIn("00:00:01,500 --> 00:00:02,500", moved)
+        self.assertIn("00:00:56,000 --> 00:00:57,500", moved)
+
     def test_real_sync(self):
         raw = self.root / "signal.wav"
         audio._ff(
