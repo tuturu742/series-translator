@@ -158,8 +158,7 @@ def test_lease_outlives_orchestrator_while_worker_runs(tmp_path):
     code = (
         "import os,sys,subprocess\n"
         "from pathlib import Path\n"
-        "from seriesdub.db import JobDB
-from seriesdub.lease import GpuLease\n"
+        "from seriesdub.lease import GpuLease\n"
         "with GpuLease(Path(sys.argv[1])).hold('x', 1) as fd:\n"
         "    p = subprocess.Popen(['sleep', '30'], stdout=-3, stderr=-3, pass_fds=(fd,))\n"
         "    print(p.pid, flush=True)\n"
