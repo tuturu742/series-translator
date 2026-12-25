@@ -48,11 +48,22 @@ Page titles and translated names seed unlocked terms. Translation can propose te
 
 ## Translate
 
-Start a llama.cpp-compatible chat server with JSON object output support. The worker sends transcript batches, matching terms, lore, wiki excerpts and selected references to the configured endpoint. Use a trusted endpoint reachable from the worker. In a container, loopback normally refers to the container itself. The worker does not download models or start the server.
+Start a llama.cpp-compatible chat server. The worker sends transcript batches, matching terms, lore, wiki excerpts and selected references to the configured endpoint. Use a trusted endpoint reachable from the worker. In a container, loopback normally refers to the container itself. The worker does not download models.
+
+Instead of running a server yourself, name a GGUF model in `config/runtimes.toml`. A llama.cpp container then runs only during the translation pass and frees its memory for the other models afterwards:
+
+```toml
+[llm_server]
+model = "/path/to/model.gguf"
+```
+
+Gemma 4 26B-A4B (Q4) is a good start. On 140 lines per direction it scored as well as Gemma 4 31B and slightly better than Qwen4 35B-A3B (COMET against human subtitles).
+
+Languages the file already has are not translated again. `overwrite_existing` in `[subtitle_policy]` and `overwrite_existing_dub` in `[audio_policy]` change that. Existing text subtitles in a target language, also those of a language that only lacks a dub, serve as reference.
 
 With ASR enabled, the worker reads `work/transcript.json` and optional `work/base_dubs.json`. Otherwise it uses a source-language text subtitle or one with unknown language. Select subtitle tracks as bases to include their aligned wording as references. FFmpeg must be available to extract subtitles. Image subtitles require OCR beforehand.
 
-Each target gets a draft translation, then a second request for polished subtitles, timed speech text and term suggestions. The worker checks line counts and preserves cue boundaries and speaker labels. It writes `work/generated/<lang>.srt` and `work/<lang>.json`. If a reply is malformed or has the wrong number of lines, the worker retries that request once. On a second failure it divides the batch in half and translates each part in order. A single line that fails both attempts stops the stage.
+The server must support JSON schema output, which fixes the number of lines in a reply. Each batch also sees the last eight lines before it. Each target gets a draft translation, then a second request for polished subtitles, timed speech text and term suggestions. The worker checks line counts and preserves cue boundaries and speaker labels. It writes `work/generated/<lang>.srt` and `work/<lang>.json`. If a reply is malformed or has the wrong number of lines, the worker retries that request once. On a second failure it divides the batch in half and translates each part in order. A single line that fails both attempts stops the stage.
 
 Completed batches and split decisions are saved under `work/translation_batches/`. After an interruption the worker reuses matching results, including terminology proposals. A change to the lines, retrieved context, references, prompts or model settings invalidates affected results. Remove this cache before rerunning translation if you replace a model without changing its configured name. Lower the batch size for small context windows. Language accuracy, pronunciation, actual speech duration and glossary adherence depend on the models.
 

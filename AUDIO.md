@@ -20,6 +20,31 @@ max_tts_tempo_stretch = 1.15
 duck_accompaniment = true
 ```
 
+## Built-in models
+
+`["builtin"]` as the value of `demucs_command`, `whisperx`, `embedding_command`
+or `tts_command` selects the models in `seriesdub.speech`: Demucs htdemucs,
+Whisper large-v3 (KB-Whisper for Swedish), ECAPA speaker embeddings and
+multilingual Chatterbox. None of them needs an account.
+
+```sh
+scripts/fetch-models.sh /path/to/models
+podman build -f workers/speech_worker/Containerfile -t localhost/seriesdub-speech-worker .
+```
+
+Workers run without network access. Mount the models as `/models` (read-only)
+and a writable folder as `/cache`, which keeps compiled GPU kernels:
+
+```toml
+[workers.asr_diarize_worker]      # the same for tts_worker; sub_sync_worker needs no devices
+kind = "container"
+image = "localhost/seriesdub-speech-worker:latest"
+devices = ["/dev/kfd", "/dev/dri"]
+mounts = ["/path/to/models:/models:ro", "/path/to/models/cache:/cache"]
+```
+
+## Commands
+
 Only accept model commands from trusted configuration. They are executable
 argument lists, run directly without a shell. Provision dependencies and model
 weights in the relevant worker environments. Set up WhisperX diarization
@@ -28,14 +53,16 @@ references you have permission to synthesize.
 
 ## Stages and artifacts
 
-* Sync needs FFmpeg only. It measures activity every 50 ms against the original
-  audio and finds peaks within ±30 seconds across up to nine windows. It fits
-  a robust linear offset and drift, then adjusts text subtitle timestamps or
-  produces a corrected FLAC. Positive offset delays a track. The manifest
-  retains the original path and records `replacement`, `offset_ms`, `drift_ppm`
-  and a correlation score under `sync`. The heuristic can mistake loud effects
-  for dialogue. Ambiguous or nonlinear matches are left intact with warnings.
-  No cut-by-cut repair or bitmap subtitle alignment yet.
+* Sync compares each existing dub and text subtitle with the original audio.
+  Subtitles are compared with speech found by a voice detector (Silero VAD, on
+  the CPU), dubs by loudness. A constant offset or linear drift is corrected.
+  Subtitles made for another cut, whose offset jumps at the breaks, are
+  realigned piece by piece (up to 60 seconds either way, pieces of at least a
+  minute). Dubs made for another cut are left alone. Offsets under 80 ms are
+  ignored. A constant dub offset is applied while packaging, without encoding
+  again. The report has `offset_ms`, `drift_ppm`, `pieces` and `confidence`;
+  ambiguous matches are left as they are, with a warning. Bitmap subtitles are
+  not aligned.
 * ASR uses the original speech track. Demucs produces the vocals and
   accompaniment with htdemucs. With `demucs = false` ASR uses the full mix
   and generated speech has no background. WhisperX runs with `--diarize`

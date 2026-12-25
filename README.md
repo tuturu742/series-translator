@@ -5,10 +5,10 @@ audio, repaired older dubs, new dubs in the characters' own voices, and subtitle
 Russian and Swedish. Everything runs locally; the target is an AMD Strix Halo machine with 128 GB
 of unified memory.
 
-> **Status: early.** Inventory, packaging, the queue, the console, subtitle and dub resync, wiki
-> indexing and the translation logic work and are tested with synthetic media. The model stages
-> (Demucs, WhisperX, speaker matching, voice cloning, a real language model) are written but have
-> only been tested with stand-ins. See [Known limits](#known-limits).
+> **Status: early.** Packaging and the resync of dubs and subtitles have run on a few real episodes.
+> Vocal separation, transcription and speaker detection have run on one, and translation on parts
+> of two. New dubs with cloned voices have only been tested with stand-ins, and no episode has gone
+> through all passes yet. See [Known limits](#known-limits).
 
 ## Install
 
@@ -61,8 +61,10 @@ Logs are in `series/<show>/logs/<episode>.log`.
 
 ## Known limits
 
-- No model stage has been run with real models yet, and the GPU container images are unproven.
-- Resync corrects a constant offset and linear drift. Different cuts are detected and left alone.
+- Voice cloning and matching voices across episodes have not been tried with real models. Of the
+  container images, only `workers/speech_worker` has been built and run.
+- Short lines are sometimes given to the wrong speaker.
+- Subtitles made for another cut are realigned; dubs made for another cut are left alone.
 - Embedded cover art is not carried over.
 
 ## More
