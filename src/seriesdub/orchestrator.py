@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from . import inbox, passes
+from . import inbox, passes, runtime
 from .config import ConfigError, SeriesConfig, load_global, load_runtimes, load_series
 from .db import JobDB
 from .inbox import EpisodeInputs
@@ -364,6 +364,8 @@ class _EpisodeRun:
         )
         with lease as fd:
             ctx.lease_fd = fd
+            if spec.gpu:
+                runtime.sweep_stale_gpu_containers(self.o.root.dir, log=ctx.log)
             return module.run(ctx)
 
 

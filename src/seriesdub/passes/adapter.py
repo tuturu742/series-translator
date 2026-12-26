@@ -27,6 +27,7 @@ def _call(ctx: PassContext, profile: dict) -> dict:
             progress=ctx.progress,
             log=ctx.log,
             extra_inputs=ctx.inputs.sidecars,
+            root=ctx.series.dir.parents[1],
         )
     except runtime.WorkerExecutionError as exc:
         raise PassError(str(exc), retryable=exc.retryable) from exc
@@ -68,7 +69,9 @@ def run(ctx: PassContext) -> PassResult:
     server = ctx.runtimes.llm_server
     if name == "translate" and server and any(knowledge.wanted(tracks, profile)):
         try:
-            with llm_server.running(server, ctx.check_cancel, log=ctx.log) as endpoint:
+            with llm_server.running(
+                server, ctx.check_cancel, log=ctx.log, root=ctx.series.dir.parents[1]
+            ) as endpoint:
                 model_name = Path(server.model).expanduser().resolve().stem
                 profile["llm"].update(endpoint=endpoint, model=model_name)
                 report = _call(ctx, profile)

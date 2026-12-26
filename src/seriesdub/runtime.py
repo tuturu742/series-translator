@@ -47,6 +47,16 @@ GPU_STAGES: frozenset[str] = frozenset(
     }
 )
 
+GPU_WORKERS: frozenset[str] = frozenset(
+    {
+        "video_clean_worker",
+        "asr_diarize_worker",
+        "llm_worker",
+        "tts_worker",
+        "llm_server",
+    }
+)
+
 DEFAULT_ROCM_DEVICES: tuple[str, ...] = ("/dev/kfd", "/dev/dri")
 DEFAULT_ROCM_EXTRA_ARGS: tuple[str, ...] = (
     "--group-add=keep-groups",
@@ -581,21 +591,17 @@ def build_run_command(
     return cmd
 
 
-def list_active_workers(engine: str = "auto") -> list[dict[str, Any]]:
-    """Return currently running SeriesDub worker containers for TUI telemetry."""
-    resolved = detect_engine(engine)
-    if resolved == "local":
+def _infer_root(series: Path) -> Path:
+    resolved = series.resolve()
+    if resolved.parent.name == "series":
+        return resolved.parents[1]
+    return resolved
+
+
+def _parse_ps_json(raw: str, engine: str) -> list[dict[str, Any]]:
+    raw = raw.strip()
+    if not raw:
         return []
-    proc = subprocess.run(
-        [resolved, "ps", "--filter", "label=seriesdub.managed=true", "--format", "json"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return []
-    workers: list[dict[str, Any]] = []
-    raw = proc.stdout.strip()
     try:
         parsed = json.loads(raw)
         items = parsed if isinstance(parsed, list) else [parsed]
@@ -608,6 +614,7 @@ def list_active_workers(engine: str = "auto") -> list[dict[str, Any]]:
                     items.append(json.loads(line))
                 except json.JSONDecodeError:
                     continue
+    workers: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -630,10 +637,105 @@ def list_active_workers(engine: str = "auto") -> list[dict[str, Any]]:
                 "worker": labels.get("seriesdub.worker", ""),
                 "stage": labels.get("seriesdub.stage", ""),
                 "episode": labels.get("seriesdub.episode", ""),
-                "engine": resolved,
+                "gpu": labels.get("seriesdub.gpu", ""),
+                "root": labels.get("seriesdub.root", ""),
+                "engine": engine,
             }
         )
     return workers
+
+
+def list_active_workers(engine: str = "auto") -> list[dict[str, Any]]:
+    """Return currently running SeriesDub worker containers for TUI telemetry."""
+    resolved = detect_engine(engine)
+    if resolved == "local":
+        return []
+    try:
+        proc = subprocess.run(
+            [resolved, "ps", "--filter", "label=seriesdub.managed=true", "--format", "json"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    return _parse_ps_json(proc.stdout, resolved)
+
+
+def sweep_stale_gpu_containers(
+    root: Path,
+    *,
+    engine: str = "auto",
+    include_unscoped: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Remove leftover GPU worker and llm_server containers for `root`.
+
+    Call only while the single-GPU lease for `root` is held (e.g. right after
+    acquiring `GpuLease.hold`), so no live GPU container for `root` can be killed.
+    Containers from other roots are left alone; containers without a `seriesdub.root`
+    label are skipped unless `include_unscoped=True`.
+    """
+    resolved = detect_engine(engine)
+    if resolved == "local":
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                resolved,
+                "ps",
+                "-a",
+                "--filter",
+                "label=seriesdub.managed=true",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+
+    target_root = str(root.resolve())
+    removed: list[str] = []
+    for entry in _parse_ps_json(proc.stdout, resolved):
+        is_gpu = (
+            entry["gpu"] == "true" or entry["worker"] in GPU_WORKERS or entry["stage"] in GPU_STAGES
+        )
+        if not is_gpu:
+            continue
+        c_root = entry["root"]
+        if c_root:
+            if c_root != target_root:
+                continue
+        elif not include_unscoped:
+            continue
+        target = entry["name"] or entry["id"]
+        if not target:
+            continue
+        try:
+            rm = subprocess.run(
+                [resolved, "rm", "-f", "-t", "5", target],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if rm.returncode == 0:
+                removed.append(target)
+                if log is not None:
+                    detail = "/".join(p for p in (entry["worker"], entry["stage"]) if p) or "gpu"
+                    log(f"[runtime] removed leftover GPU container {target} ({detail})")
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return removed
 
 
 def _local_python_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -664,6 +766,7 @@ def run_stage_in_worker(
     progress: Callable[[float, str], None] | None = None,
     log: Callable[[str], None] | None = None,
     extra_inputs: Sequence[Path] | None = None,
+    root: Path | None = None,
 ) -> dict[str, Any]:
     """Execute a SeriesDub stage via container, command worker, or local subprocess.
 
@@ -748,6 +851,8 @@ def run_stage_in_worker(
                     "seriesdub.stage": stage,
                     "seriesdub.episode": episode_p.name,
                     "seriesdub.series": series_p.name,
+                    "seriesdub.gpu": "true" if (worker.gpu or stage in GPU_STAGES) else "false",
+                    "seriesdub.root": str((root or _infer_root(series_p)).resolve()),
                 },
                 check_devices=True,
             )
@@ -840,11 +945,15 @@ def run_stage_in_worker(
             ) from exc
         except BaseException as exc:
             if container_engine and container_name:
-                subprocess.run(
-                    [container_engine, "rm", "-f", "-t", "5", container_name],
-                    capture_output=True,
-                    check=False,
-                )
+                try:
+                    subprocess.run(
+                        [container_engine, "rm", "-f", "-t", "5", container_name],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
             if isinstance(exc, ProcessTimeout):
                 raise WorkerExecutionError(
                     f"{worker.name} timed out on stage {stage}: {exc}{fallback_note}",

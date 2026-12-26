@@ -464,6 +464,106 @@ class TestExecutionAndInspection(unittest.TestCase):
             self.assertNotIn("Traceback", msg)
             self.assertTrue(any("Traceback" in line for line in logged))
 
+    def test_sweep_stale_gpu_containers_filters_by_root_and_gpu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_a = (Path(tmp) / "root_a").resolve()
+            root_b = (Path(tmp) / "root_b").resolve()
+            root_a.mkdir()
+            root_b.mkdir()
+
+            ps_payload = json.dumps(
+                [
+                    {
+                        "Id": "111111111111",
+                        "Names": ["seriesdub-asr-leftover"],
+                        "Status": "Up 4 minutes",
+                        "Labels": {
+                            "seriesdub.managed": "true",
+                            "seriesdub.worker": "asr_diarize_worker",
+                            "seriesdub.stage": "asr",
+                            "seriesdub.gpu": "true",
+                            "seriesdub.root": str(root_a),
+                        },
+                    },
+                    {
+                        "Id": "222222222222",
+                        "Names": ["seriesdub-llm-leftover"],
+                        "Status": "Exited (137)",
+                        "Labels": {
+                            "seriesdub.managed": "true",
+                            "seriesdub.worker": "llm_server",
+                            "seriesdub.gpu": "true",
+                            "seriesdub.root": str(root_a),
+                        },
+                    },
+                    {
+                        "Id": "333333333333",
+                        "Names": ["seriesdub-mux-cpu"],
+                        "Status": "Up 10 seconds",
+                        "Labels": {
+                            "seriesdub.managed": "true",
+                            "seriesdub.worker": "mux_worker",
+                            "seriesdub.stage": "mux",
+                            "seriesdub.gpu": "false",
+                            "seriesdub.root": str(root_a),
+                        },
+                    },
+                    {
+                        "Id": "444444444444",
+                        "Names": ["seriesdub-tts-other-root"],
+                        "Status": "Up 2 minutes",
+                        "Labels": {
+                            "seriesdub.managed": "true",
+                            "seriesdub.worker": "tts_worker",
+                            "seriesdub.stage": "tts",
+                            "seriesdub.gpu": "true",
+                            "seriesdub.root": str(root_b),
+                        },
+                    },
+                    {
+                        "Id": "555555555555",
+                        "Names": ["seriesdub-asr-legacy"],
+                        "Status": "Up 1 hour",
+                        "Labels": {
+                            "seriesdub.managed": "true",
+                            "seriesdub.worker": "asr_diarize_worker",
+                            "seriesdub.stage": "asr",
+                        },
+                    },
+                ]
+            )
+            rm_targets: list[str] = []
+
+            def fake_run(cmd, **_kwargs):
+                if cmd[1] == "ps":
+                    self.assertIn("-a", cmd)
+                    return subprocess.CompletedProcess(cmd, 0, stdout=ps_payload, stderr="")
+                if cmd[1] == "rm":
+                    rm_targets.append(cmd[-1])
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            logs: list[str] = []
+            with (
+                mock.patch("seriesdub.runtime.detect_engine", return_value="podman"),
+                mock.patch("subprocess.run", side_effect=fake_run),
+            ):
+                removed = runtime.sweep_stale_gpu_containers(root_a, log=logs.append)
+            self.assertEqual(removed, ["seriesdub-asr-leftover", "seriesdub-llm-leftover"])
+            self.assertEqual(rm_targets, ["seriesdub-asr-leftover", "seriesdub-llm-leftover"])
+            self.assertEqual(len(logs), 2)
+
+            rm_targets.clear()
+            with (
+                mock.patch("seriesdub.runtime.detect_engine", return_value="podman"),
+                mock.patch("subprocess.run", side_effect=fake_run),
+            ):
+                removed_all = runtime.sweep_stale_gpu_containers(root_a, include_unscoped=True)
+            self.assertEqual(
+                removed_all,
+                ["seriesdub-asr-leftover", "seriesdub-llm-leftover", "seriesdub-asr-legacy"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

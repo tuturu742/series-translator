@@ -27,10 +27,12 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def command(server: LlmServer, name: str, port: int) -> list[str]:
+def command(server: LlmServer, name: str, port: int, *, root: Path | None = None) -> list[str]:
     model = Path(server.model).expanduser().resolve()
     cmd = ["podman", "run", "-d", "--name", name, "--label", "seriesdub.managed=true"]
-    cmd += ["--label", "seriesdub.worker=llm_server"]
+    cmd += ["--label", "seriesdub.worker=llm_server", "--label", "seriesdub.gpu=true"]
+    if root is not None:
+        cmd += ["--label", f"seriesdub.root={root.resolve()}"]
     cmd += ["--cap-drop", "all", "--security-opt", "no-new-privileges"]
     cmd += ["--security-opt", "label=disable", "-p", f"127.0.0.1:{port}:8080"]
     for device in server.devices:
@@ -72,6 +74,8 @@ def running(
     server: LlmServer,
     check_cancel: Callable[[], None],
     log: Callable[[str], None] | None = None,
+    *,
+    root: Path | None = None,
 ) -> Iterator[str]:
     """Start the server, wait until it answers, and give its chat endpoint."""
     if not Path(server.model).expanduser().is_file():
@@ -84,7 +88,7 @@ def running(
             log(f"[llm_server] starting {Path(server.model).name} on 127.0.0.1:{port}")
         try:
             started = subprocess.run(
-                command(server, name, port),
+                command(server, name, port, root=root),
                 capture_output=True,
                 text=True,
                 errors="replace",
