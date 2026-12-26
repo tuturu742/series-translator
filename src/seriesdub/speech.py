@@ -556,7 +556,7 @@ def _merge_voices(x, labels, alike: float = 0.6):
 
 _SILERO_VOWEL = re.compile(r"\+([аеиоуыэюяАЕИОУЫЭЮЯ])")
 _SILERO_YO = re.compile(r"\+([ёЁ])")
-_STRESSED_WORD = re.compile(r"\S*\u0301\S*")
+_WORD = re.compile(r"[\w\u0301+-]+")
 
 
 def format_silero_stress(text: str) -> str:
@@ -593,9 +593,15 @@ def stress_russian(text: str) -> str:
     accentor = _ru_accentor()
     if accentor is None:
         return text
-    ignore = _STRESSED_WORD.findall(text) or None
-    stressed = accentor(text, stress_single_vowel=False, words_to_ignore=ignore)
-    return format_silero_stress(stressed)
+    marked = _WORD.findall(text)
+    ignore = [word for word in marked if "\u0301" in word]
+    stressed = accentor(text, stress_single_vowel=False, words_to_ignore=ignore or None)
+    stressed = format_silero_stress(stressed)
+    # The model adds its own guess to words that are already marked, so put those back.
+    if ignore and len(_WORD.findall(stressed)) == len(marked):
+        words = iter(marked)
+        stressed = _WORD.sub(lambda m: w if "\u0301" in (w := next(words)) else m[0], stressed)
+    return stressed
 
 
 def _in_fixed_sizes(vocoder, step: int = 100):

@@ -44,3 +44,11 @@ def test_stress_russian_skips_non_cyrillic_or_missing_model(monkeypatch):
 
     monkeypatch.setattr(speech, "_ru_accentor", lambda: None)
     assert speech.stress_russian("Привет мир") == "Привет мир"
+
+
+def test_stress_given_in_the_text_wins(monkeypatch):
+    def second_guess(text, **_):
+        return text.replace("мо\u0301рковь", "мо\u0301рк+овь").replace("вода", "вод+а")
+
+    monkeypatch.setattr(speech, "_ru_accentor", lambda: second_guess)
+    assert speech.stress_russian("вода, мо\u0301рковь.") == "вода\u0301, мо\u0301рковь."
