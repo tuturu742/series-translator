@@ -77,6 +77,10 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         self.assertEqual(audio.tts(*self.args)["generated"], ["sv"])
         with wave.open(str(self.work / "generated/sv.wav")) as wav:
             self.assertAlmostEqual(wav.getnframes() / wav.getframerate(), 4, delta=0.05)
+        kept = list((self.work / "speech_lines/sv").glob("*.wav"))
+        before = [p.stat().st_mtime_ns for p in kept]
+        audio.tts(*self.args)  # nothing changed: the line is not spoken again
+        self.assertEqual((len(kept), [p.stat().st_mtime_ns for p in kept]), (1, before))
         script[0]["end"] = 1.5
         script.append(dict(start=2, end=5, speaker="UNKNOWN", text="Hello"))
         script.append(dict(start=6, end=5, speaker="A", text="Invalid"))

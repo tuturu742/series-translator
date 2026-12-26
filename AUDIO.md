@@ -101,6 +101,9 @@ references you have permission to synthesize.
   The stage fails when no requested new dub can be synthesized.
   Each successful language produces
   `work/generated/<lang>.wav`.
+  Spoken lines are kept in `work/speech_lines/<lang>/`, so an interrupted
+  episode goes on where it stopped and only changed lines are spoken again.
+  Expect about 7 seconds per line on Strix Halo with the built-in model.
 
 Run `python -m unittest tests.test_audio` from the installed project. The
 tests use synthetic signals and deterministic stand-ins for model commands.

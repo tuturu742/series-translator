@@ -422,6 +422,23 @@ def _merge_voices(x, labels, alike: float = 0.6):
 # --- voice cloning --------------------------------------------------------------------------
 
 
+def _in_fixed_sizes(vocoder, step: int = 100):
+    """Pad spectrograms to multiples of 2 s, and cut the sound to what was asked for.
+
+    ROCm compiles its kernels for each new length, which takes up to 20 s; sound takes 0.3 s.
+    """
+    import torch
+
+    def run(mel, cache_source=None):
+        length = mel.shape[2]
+        size = -(-length // step) * step
+        silence = -11.5  # log of the smallest magnitude in the spectrogram
+        wav, source = vocoder(torch.nn.functional.pad(mel, (0, size - length), value=silence))
+        return wav[..., : wav.shape[-1] // size * length], source
+
+    return run
+
+
 class Voice:
     """Chatterbox. Preparing a reference is slow, so results are kept per reference file."""
 
@@ -432,6 +449,7 @@ class Voice:
         # It would download a word splitter that only Chinese needs.
         tokenizer.ChineseCangjieConverter._init_segmenter = lambda self: None
         self.model = ChatterboxMultilingualTTS.from_pretrained(device=_device())
+        self.model.s3gen.hift_inference = _in_fixed_sizes(self.model.s3gen.hift_inference)
         self.prepared: dict[str, object] = {}
 
     def say(self, text: str, language: str, reference: str, out: Path) -> None:

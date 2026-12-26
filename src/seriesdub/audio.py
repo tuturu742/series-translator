@@ -1,9 +1,12 @@
 """Audio passes. External model processes run without shell expansion."""
 
+import functools
+import hashlib
 import itertools
 import json
 import math
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -586,12 +589,19 @@ def _mix(pending, pcm):
     pending.extend(samples[overlap:])
 
 
-def _render(lines, lang, voices, characters, command, limit, tmp, output):
+@functools.cache
+def _digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
     model = None
     rate = 24000
     cursor = 0
     pending = array("h")
     warnings = []
+    used = set()
+    kept.mkdir(parents=True, exist_ok=True)
     references = {}
     for cid, info in characters.items():
         for clip in info.get("reference_clips", []):
@@ -606,20 +616,8 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output):
     for line, following in itertools.pairwise(ordered):
         room[id(line)] = following["start"] - line["start"] - 0.1
 
-    def synthesize(line, raw):
+    def synthesize(line, reference, raw):
         nonlocal model
-        speaker = line.get("speaker", "UNKNOWN")
-        reference = references.get(speaker)
-        if command and not reference:
-            reference = references.get(fallback)
-            voice = fallback or "espeak-ng"
-            warnings.append(
-                dict(
-                    kind="fallback_voice",
-                    at_s=line["start"],
-                    message=f"{lang}: no reference for {speaker}, using {voice}",
-                )
-            )
         if command and reference:
             if command == BUILTIN:
                 if model is None:
@@ -648,9 +646,30 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output):
             duration = max(duration, min(room[id(line)], duration + 1.5))
         if line["start"] < 0 or duration <= 0:
             raise ValueError("Invalid speech timing")
-        raw = tmp / "clip.wav"
-        raw.unlink(missing_ok=True)
-        synthesize(line, raw)
+        speaker = line.get("speaker", "UNKNOWN")
+        reference = references.get(speaker)
+        if command and not reference:
+            reference = references.get(fallback)
+            voice = fallback or "espeak-ng"
+            warnings.append(
+                dict(
+                    kind="fallback_voice",
+                    at_s=line["start"],
+                    message=f"{lang}: no reference for {speaker}, using {voice}",
+                )
+            )
+        voice = _digest(reference) if command and reference else ""
+        identity = json.dumps([lang, line["text"], voice, command])
+        raw = kept / (hashlib.sha256(identity.encode()).hexdigest()[:32] + ".wav")
+        used.add(raw)
+        if not raw.exists():  # an interrupted episode goes on where it stopped
+            clip = tmp / "clip.wav"
+            clip.unlink(missing_ok=True)
+            synthesize(line, reference, clip)
+            with wave.open(str(clip), "rb") as wav:
+                if not wav.getnframes():
+                    raise ValueError("Empty speech clip")
+            shutil.move(clip, raw)
         with wave.open(str(raw), "rb") as wav:
             factor = wav.getnframes() / wav.getframerate() / duration
         if factor > limit:
@@ -729,6 +748,8 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output):
                 )
             _mix(pending, pcm)
         stream.writeframesraw(pending)
+    for old in set(kept.glob("*.wav")) - used:  # lines that have changed since
+        old.unlink()
     return bool(pending), warnings
 
 
@@ -770,6 +791,7 @@ def tts(series, source, episode, config):
                 policy.get("max_tts_tempo_stretch", 1.15),
                 tmp,
                 voice,
+                work / "speech_lines" / lang,
             )
             warnings.extend(issues)
             if not rendered:
