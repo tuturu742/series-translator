@@ -103,6 +103,8 @@ references you have permission to synthesize.
   The stage fails when no requested new dub can be synthesized.
   Each successful language produces
   `work/generated/<lang>.wav`.
+  Names the recogniser misspells can be corrected for a whole series with
+  `spelling = { "Smyth" = "Smith" }` under `[audio]` in `series.toml`.
   Lines marked `sung` in the transcript are not translated or dubbed; the
   original singing is mixed back in there. The built-in models set the mark.
   Spoken lines are kept in `work/speech_lines/<lang>/`, so an interrupted

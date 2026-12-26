@@ -136,6 +136,11 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         self.assertEqual(audio._songs([line(20, 21, True), line(30, 31, True)])[1], [29.5, 31.5])
         self.assertEqual(audio._songs(lines[:1]), [])
 
+    def test_respell_whole_words_only(self):
+        lines = [dict(text="Smyth, Smythe and Smyths")]
+        audio._respell(lines, {"Smyth": "Smith"})
+        self.assertEqual(lines[0]["text"], "Smith, Smythe and Smyths")
+
     def test_mix_overlap(self):
         from array import array
 

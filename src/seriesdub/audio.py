@@ -463,6 +463,13 @@ def _spoken_cues(tracks, lang):
     return max(found, key=lambda cues: sum(len(c["text"]) for c in cues), default=None)
 
 
+def _respell(lines, spelling):
+    """Give names that are misheard in several ways the one spelling chosen for the series."""
+    for line in lines:
+        for heard, name in spelling.items():
+            line["text"] = re.sub(rf"\b{re.escape(heard)}\b", lambda _, n=name: n, line["text"])
+
+
 def asr(series, source, episode, config):
     work = episode / "work"
     settings = config.get("audio", {})
@@ -472,6 +479,7 @@ def asr(series, source, episode, config):
     if "separate" not in config.get("plan", []):
         separate(series, source, episode, config)
     lines = _transcribe(work, work / "speech.wav", settings, lang, _spoken_cues(tracks, lang))
+    _respell(lines, settings.get("spelling", {}))
     warnings = []
     songs = 0
     if settings.get("whisperx") == BUILTIN:
