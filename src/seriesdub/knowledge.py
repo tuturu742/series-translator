@@ -481,8 +481,8 @@ _POLISH = (
     "actor says: the same as the subtitle if that has at most `room` characters, else a shorter "
     "way to say the same in about `room` characters, still a natural and complete phrase, and with "
     "numbers and abbreviations written out as words. In Russian, spell foreign names "
-    "the way they sound: l before a consonant is soft (Nilsson is Нильссон, not Нилссон). Terms lists only names of people, "
-    "places and organisations that occur in the lines."
+    "the way they sound: l before a consonant is soft (Nilsson is Нильссон, not Нилссон). "
+    "Terms lists only names of people, places and organisations that occur in the lines."
 )
 _FIELDS = {_DRAFT: ("draft",), _POLISH: ("subtitles", "speech")}
 
