@@ -310,3 +310,25 @@ def test_recapitalizing_unmatched_speech_leaves_input_intact():
     words = _heard("Yes well I agree")
     correct(words, [{"start": 0, "end": 3, "text": "YES. I AGREE."}])
     assert words == _heard("Yes well I agree")
+
+
+def test_a_voice_reference_holds_one_person():
+    from seriesdub.speech import one_voice
+
+    a, b = [1.0, 0.0], [0.0, 1.0]
+    # The longest line belongs to someone else in the same group.
+    assert one_voice([b, a, a, a], [6.0, 3.0, 3.0, 3.0]) == [1, 2, 3]
+    assert one_voice([a, a, a], [5.0, 5.0, 5.0]) == [0, 1]
+    assert one_voice([a], [2.0]) == [0]
+    assert one_voice([], []) == []
+
+
+def test_voice_model_is_chosen_per_language():
+    import pytest
+    from pydantic import ValidationError
+
+    from seriesdub.config import AudioConfig
+
+    assert AudioConfig(tts_models={"ru": "voxcpm2"}).tts_models == {"ru": "voxcpm2"}
+    with pytest.raises(ValidationError):
+        AudioConfig(tts_models={"ru": "unknown"})

@@ -644,3 +644,57 @@ class Voice:
         except IndexError as exc:  # it sometimes stops before the first sound of a short line
             raise ValueError(f"nothing was spoken for {text!r}") from exc
         soundfile.write(str(out), audio.squeeze(0).numpy(), self.model.sr, "PCM_16")
+
+
+class VoxVoice:
+    """VoxCPM2: slower than Chatterbox, with less of the original speaker's accent."""
+
+    steps = 25  # of refinement; 10 is a third faster and sounds rougher
+
+    def __init__(self) -> None:
+        from voxcpm import VoxCPM
+
+        path = _snapshot("openbmb/VoxCPM2")
+        # Compiling takes minutes for each new length on ROCm.
+        self.model = VoxCPM.from_pretrained(path, load_denoiser=False, optimize=False)
+
+    def say(self, text: str, language: str, reference: str, out: Path) -> None:
+        import numpy as np
+        import soundfile
+
+        audio = self.model.generate(
+            text=text, reference_wav_path=reference, cfg_value=2.0, inference_timesteps=self.steps
+        )
+        audio = np.asarray(audio, dtype="float32").squeeze()
+        if not audio.size or not np.abs(audio).max() > 1e-3:
+            raise ValueError(f"nothing was spoken for {text!r}")
+        soundfile.write(str(out), audio, self.model.tts_model.sample_rate, "PCM_16")
+
+
+VOICES = {"chatterbox": Voice, "voxcpm2": VoxVoice}
+
+
+def one_voice(vectors: list[list[float]], seconds: list[float], enough=8.0, alike=0.5) -> list[int]:
+    """Pick clips for a voice reference: those most like each other, up to `enough` seconds.
+
+    A group of lines can hold more than one person; the longest lines alone may mix them.
+    """
+
+    def cos(a, b):
+        return sum(x * y for x, y in zip(a, b, strict=True))
+
+    def support(i):
+        return sum(
+            s * max(0.0, cos(vectors[i], v) - alike) for v, s in zip(vectors, seconds, strict=True)
+        )
+
+    if not vectors:
+        return []
+    centre = max(range(len(vectors)), key=support)
+    picked, total = [], 0.0
+    for i in sorted(range(len(vectors)), key=lambda i: -cos(vectors[i], vectors[centre])):
+        if picked and (total >= enough or cos(vectors[i], vectors[centre]) < alike):
+            break
+        picked.append(i)
+        total += seconds[i]
+    return sorted(picked)

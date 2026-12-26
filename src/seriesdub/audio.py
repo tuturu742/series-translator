@@ -522,6 +522,36 @@ def _cos(a, b):
     return sum(x * y for x, y in zip(a, b, strict=True)) / (math.hypot(*a) * math.hypot(*b))
 
 
+def _reference_lines(spoken, everyone, sound, tmp):
+    """The lines that show one voice best: long enough, spoken alone, and alike."""
+
+    def alone(line):
+        return not any(
+            x is not line and x["start"] < line["end"] and line["start"] < x["end"]
+            for x in everyone
+        )
+
+    longest = sorted(spoken, key=lambda x: x["start"] - x["end"])
+    lines = [x for x in longest if x["end"] - x["start"] >= 1.5 and alone(x)][:24]
+    if not lines:
+        return longest[:4]
+    vectors = []
+    for line in lines:
+        _ff("-ss", line["start"], "-t", line["end"] - line["start"], "-i", sound, tmp)
+        vectors.append(speech.embedding(tmp))
+    tmp.unlink()
+    return [lines[i] for i in speech.one_voice(vectors, [x["end"] - x["start"] for x in lines])]
+
+
+def _narrow(path):
+    """Whether a reference was cut from the 16 kHz copy, as they were at first."""
+    try:
+        with wave.open(str(path), "rb") as wav:
+            return wav.getframerate() <= 16000
+    except (FileNotFoundError, wave.Error, EOFError):
+        return True
+
+
 def diarize(series, source, episode, config):
     work = episode / "work"
     lines = json.loads((work / "segments.json").read_text())
@@ -539,18 +569,25 @@ def diarize(series, source, episode, config):
         for i, speaker in enumerate(sorted({line["speaker"] for line in lines} - {"UNKNOWN"})):
             # Several of the longest lines describe a voice better than one.
             spoken = [x for x in lines if x["speaker"] == speaker and not x.get("undubbed")]
-            picked, duration = [], 0
-            for line in sorted(spoken, key=lambda x: x["start"] - x["end"]):
-                if duration >= 10:
-                    break
-                picked.append(line)
-                duration += line["end"] - line["start"]
+            if command == BUILTIN:
+                picked = _reference_lines(spoken, lines, work / "speech.wav", work / "line.wav")
+            else:
+                picked, duration = [], 0
+                for line in sorted(spoken, key=lambda x: x["start"] - x["end"]):
+                    if duration >= 10:
+                        break
+                    picked.append(line)
+                    duration += line["end"] - line["start"]
+            duration = sum(x["end"] - x["start"] for x in picked)
             if duration < 1:
                 warnings.append(f"Short reference for {speaker}")
                 continue
             clip = work / f"ref-{i}.wav"
             keep = "+".join(f"between(t,{x['start']},{x['end']})" for x in picked)
-            _ff("-i", work / "speech.wav", "-af", f"aselect='{keep}',asetpts=N/SR/TB", clip)
+            cut = ["-af", f"aselect='{keep}',asetpts=N/SR/TB"]
+            _ff("-i", work / "speech.wav", *cut, clip)
+            stems = (work / "vocals.wav", work / "htdemucs" / "source" / "vocals.wav")
+            full = next((x for x in stems if x.exists()), None)  # speech.wav has no treble
             if command == BUILTIN:
                 vector = speech.embedding(clip)
             elif command == ["speechbrain"]:
@@ -575,6 +612,9 @@ def diarize(series, source, episode, config):
             best = max(scores, key=scores.get, default=None)
             if best and scores[best] >= bank.get("speaker_match_threshold", 0.6):
                 mapping[speaker] = best
+                ref = voices / characters[best]["reference_clips"][0]["path"]
+                if full and _narrow(ref):
+                    _ff("-i", full, *cut, "-ac", 1, ref)
             elif bank.get("auto_enroll_new_speakers", True):
                 n = len(characters) + 1
                 while f"CHAR_{n:03}" in characters:
@@ -582,7 +622,10 @@ def diarize(series, source, episode, config):
                 cid = f"CHAR_{n:03}"
                 ref = voices / cid / "ref_01.wav"
                 ref.parent.mkdir(parents=True, exist_ok=True)
-                clip.replace(ref)
+                if full:
+                    _ff("-i", full, *cut, "-ac", 1, ref)
+                else:
+                    clip.replace(ref)
                 characters[cid] = {
                     "centroid": vector,
                     "locked_after_episode": episode.name,
@@ -666,9 +709,11 @@ def _short_pauses(pcm, rate, keep=0.16):
     return out.tobytes()
 
 
-def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
+def _render(
+    lines, lang, voices, characters, command, limit, tmp, output, kept, voice_model="chatterbox"
+):
     model = None
-    rate = 24000
+    rate = 48000
     cursor = 0
     pending = array("h")
     warnings = []
@@ -695,7 +740,7 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
         if command and reference:
             if command == BUILTIN:
                 if model is None:
-                    model = speech.Voice()
+                    model = speech.VOICES[voice_model]()
                 model.say(line["text"], lang, reference, raw)
                 return
             if command == ["chatterbox"]:
@@ -733,7 +778,10 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
                 )
             )
         voice = _digest(reference) if command and reference else ""
-        identity = json.dumps([lang, line["text"], voice, command])
+        by = command
+        if command == BUILTIN and voice_model != "chatterbox":
+            by = [*command, voice_model, speech.VOICES[voice_model].steps]
+        identity = json.dumps([lang, line["text"], voice, by])
         raw = kept / (hashlib.sha256(identity.encode()).hexdigest()[:32] + ".wav")
         used.add(raw)
         seconds = _clip_duration(raw)
@@ -879,6 +927,7 @@ def tts(series, source, episode, config):
                 tmp,
                 voice,
                 work / "speech_lines" / lang,
+                settings.get("tts_models", {}).get(lang, "chatterbox"),
             )
             warnings.extend(issues)
             if not rendered:

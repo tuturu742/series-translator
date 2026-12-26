@@ -95,6 +95,8 @@ class AudioConfig(_Section):
     whisperx: list[str] = ["whisperx"]
     embedding_command: list[str] = []
     tts_command: list[str] = []
+    # Which built-in voice model speaks a language; Chatterbox where none is named.
+    tts_models: dict[Literal["en", "ru", "sv"], Literal["chatterbox", "voxcpm2"]] = {}
     preview_espeak: bool = False
     spelling: dict[str, str] = {}  # misheard name = the right one
 
