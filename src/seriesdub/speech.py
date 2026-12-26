@@ -72,6 +72,36 @@ def voice_activity(path: Path) -> list[tuple[float, float]]:
     return [(s["start"] / RATE, s["end"] / RATE) for s in found]
 
 
+def loud_voices(audio, speech, weakest=20, gap=0.4, shortest=0.3):
+    """`speech` and every other stretch where the separated vocals are as loud as talk is.
+
+    The detector knows ordinary talk; it misses much of what is shouted, half sung or squeaked,
+    which in a cartoon can be half of all lines.
+    """
+    import numpy as np
+
+    if not speech:
+        return speech
+    step = RATE // 20
+    frames = audio[: len(audio) // step * step].reshape(-1, step)
+    level = 20 * np.log10(np.sqrt((frames**2).mean(axis=1)) + 1e-6)
+    talk = np.zeros(len(level), bool)
+    for a, b in speech:
+        talk[int(a * 20) : int(b * 20)] = True
+    if not talk.any():
+        return speech
+    loud = level >= np.percentile(level[talk], weakest)
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], loud.astype(int), [0]])))
+    found = [(a / 20, b / 20) for a, b in edges.reshape(-1, 2)]
+    joined = []
+    for a, b in sorted([*found, *speech]):
+        if joined and a - joined[-1][1] < gap:
+            joined[-1][1] = max(b, joined[-1][1])
+        else:
+            joined.append([a, b])
+    return [(a, b) for a, b in joined if b - a >= shortest]
+
+
 # --- vocals and accompaniment ---------------------------------------------------------------
 
 
@@ -201,6 +231,21 @@ def rejoin(words: list[dict], pause: float = 0.7) -> list[dict]:
     return out
 
 
+def _text(words: list[dict]) -> str:
+    return " ".join("".join(w["text"] for w in words).split())
+
+
+_CAPTIONS = {"", "musik", "music", "музыка"}  # what Whisper writes when nobody speaks
+_CRIES = set("a ah aha ahh aj eh ehh ha haha hehe hihi hm hmm hmmm mm mmm mhm o oh ohh oj uh uhh "
+             "um wow å åh ä äh ö öh а ага ах ой ох у ух э эй эх хм м".split())  # fmt: skip
+
+
+def is_cry(text: str) -> bool:
+    """Laughs, sighs and shouts without words, which nobody needs to translate or say again."""
+    heard = re.findall(r"\w+", text.lower())
+    return bool(heard) and all(w in _CRIES or re.search(r"([^\W\d])\1\1", w) for w in heard)
+
+
 def sentences(words: list[dict], pause: float = 0.7) -> list[list[dict]]:
     out: list[list[dict]] = []
     for w in words:
@@ -232,22 +277,25 @@ def lines(words: list[dict], speaker_at) -> list[dict]:
     out: list[dict] = []
     for sentence in sentences(words):
         speaker = speaker_at(sentence[0]["start"], sentence[-1]["end"])
+        cry = is_cry(_text(sentence))
         for part in _split(sentence):
             last = out[-1] if out else None
             if (
                 last
                 and last["speaker"] == speaker
+                and last.get("undubbed", False) == cry
                 and part[0]["start"] - last["words"][-1]["end"] < 0.4
                 and not _too_long(last["words"] + part)
             ):
                 last["words"] += part
             else:
-                out.append({"speaker": speaker, "words": list(part)})
+                kept = {"undubbed": True} if cry else {}
+                out.append({"speaker": speaker, "words": list(part), **kept})
     for line in out:
         w = line["words"]
         line["start"], line["end"] = round(w[0]["start"], 3), round(w[-1]["end"], 3)
         line["end"] = max(line["end"], round(line["start"] + 0.2, 3))
-        line["text"] = " ".join("".join(x["text"] for x in w).split())
+        line["text"] = _text(w)
         del line["words"]
     return out
 
@@ -330,18 +378,20 @@ def transcribe(path: Path, language: str, cues: list[dict] | None = None) -> lis
     speech = voice_activity(path)
     if not speech:
         return []
+    speech = loud_voices(audio, speech)
     words = fit_to_speech(_words(audio, speech, language), speech)
     if cues:
         words, replaced = correct(words, cues)
         print(f"{replaced} words corrected with subtitles", flush=True)
-    return lines(rejoin(words), _speakers(audio, speech))
+    said = [s for s in sentences(rejoin(words)) if _text(s).strip(" .!").lower() not in _CAPTIONS]
+    return lines(list(itertools.chain(*said)), _speakers(audio, speech))
 
 
 # --- songs ----------------------------------------------------------------------------------
 
 
 def mark_songs(mix: Path, vocals: Path, lines: list[dict]) -> int:
-    """Set `sung` on lines that are sung to music; returns how many."""
+    """Set `undubbed` on lines that are sung to music; returns how many."""
     sounds, voices = _load(mix), _load(vocals)
 
     def around(audio, line):
@@ -360,7 +410,7 @@ def mark_songs(mix: Path, vocals: Path, lines: list[dict]) -> int:
     scores = _sound_scores([around(voices, x) for x in maybe])
     for line, (_, music, singing) in zip(maybe, scores, strict=True):
         if max(music, singing) > 0.05:
-            line["sung"] = True
+            line["undubbed"] = True
             found += 1
     return found
 

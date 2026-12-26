@@ -105,8 +105,9 @@ references you have permission to synthesize.
   `work/generated/<lang>.wav`.
   Names the recogniser misspells can be corrected for a whole series with
   `spelling = { "Smyth" = "Smith" }` under `[audio]` in `series.toml`.
-  Lines marked `sung` in the transcript are not translated or dubbed; the
-  original singing is mixed back in there. The built-in models set the mark.
+  Lines marked `undubbed` in the transcript, songs and cries without words,
+  are not translated or dubbed. The built-in models set the mark. The original
+  voices are mixed back in there and wherever else nothing is dubbed.
   Spoken lines are kept in `work/speech_lines/<lang>/`, so an interrupted
   episode goes on where it stopped and only changed lines are spoken again.
   Expect about 7 seconds per line on Strix Halo with the built-in model.

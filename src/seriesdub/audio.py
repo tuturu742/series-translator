@@ -515,7 +515,7 @@ def asr(series, source, episode, config):
     _save(work / "base_dubs.json", bases)
     _save(work / "transcript.json", lines)
     _save(work / "segments.json", lines)
-    return {"language": lang, "segments": len(lines), "sung": songs, "warnings": warnings}
+    return {"language": lang, "segments": len(lines), "songs": songs, "warnings": warnings}
 
 
 def _cos(a, b):
@@ -538,7 +538,7 @@ def diarize(series, source, episode, config):
     else:
         for i, speaker in enumerate(sorted({line["speaker"] for line in lines} - {"UNKNOWN"})):
             # Several of the longest lines describe a voice better than one.
-            spoken = [x for x in lines if x["speaker"] == speaker and not x.get("sung")]
+            spoken = [x for x in lines if x["speaker"] == speaker and not x.get("undubbed")]
             picked, duration = [], 0
             for line in sorted(spoken, key=lambda x: x["start"] - x["end"]):
                 if duration >= 10:
@@ -826,22 +826,16 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
     return bool(pending), warnings
 
 
-def _songs(transcript, pad=0.5, gap=4.0):
-    """Where to keep the original singing: sung lines, joined when only music is between them."""
+def _undubbed(transcript, pad=0.25, shortest=0.5):
+    """Where the original voices stay: songs, laughs and everything else between dubbed lines."""
     spans = []
-    talk_end = 0.0
-    joined = False
+    cursor = 0.0
     for line in sorted(transcript, key=lambda x: x["start"]):
-        if not line.get("sung"):
-            if joined:  # someone talks right after the song
-                spans[-1][1] = max(min(spans[-1][1], line["start"]), spans[-1][0])
-            talk_end, joined = line["end"], False
-        elif joined and line["start"] - spans[-1][1] < gap:
-            spans[-1][1] = line["end"] + pad
-        else:
-            spans.append([max(talk_end, line["start"] - pad), line["end"] + pad])
-            joined = True
-    return spans
+        if not line.get("undubbed"):
+            if line["start"] - pad - cursor >= shortest:
+                spans.append((round(cursor, 2), round(line["start"] - pad, 2)))
+            cursor = max(cursor, line["end"] + pad)
+    return [*spans, (round(cursor, 2), 1e6)]
 
 
 def tts(series, source, episode, config):
@@ -856,7 +850,7 @@ def tts(series, source, episode, config):
     policy = config.get("audio_policy", {})
     tracks = json.loads((episode / config.get("_manifest", "manifest.json")).read_text())["tracks"]
     transcript = work / "transcript.json"
-    songs = _songs(json.loads(transcript.read_text())) if transcript.exists() else []
+    original = _undubbed(json.loads(transcript.read_text())) if transcript.exists() else []
     created = []
     failed = []
     warnings = []
@@ -903,10 +897,10 @@ def tts(series, source, episode, config):
                         "[bed][voice]"
                     )
                 inputs = ["-i", bed, "-i", voice]
-                if songs and (work / "vocals.wav").exists():
+                if original and (work / "vocals.wav").exists():
                     inputs += ["-i", work / "vocals.wav"]
-                    sung = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in songs)
-                    graph = f"[2:a]volume=0:enable='not({sung})'[sung];{graph}[sung]"
+                    kept = "+".join(f"between(t,{a},{b})" for a, b in original)
+                    graph = f"[2:a]volume=0:enable='not({kept})'[kept];{graph}[kept]"
                 count = len(inputs) // 2
                 graph += f"amix=inputs={count}:normalize=0,alimiter"
                 _ff(*inputs, "-filter_complex", graph, tmp / "mix.wav")

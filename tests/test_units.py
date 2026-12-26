@@ -223,6 +223,24 @@ def test_a_first_word_timed_too_early_joins_its_sentence():
     assert speech.rejoin(words) == words
 
 
+def test_cries_are_lines_of_their_own():
+    assert speech.is_cry("Wiii! Ha ha, åh...")
+    assert not speech.is_cry("Oh no!") and not speech.is_cry("...")
+    said = [("Yes.", 0, 1), ("Waaa!", 1, 2), ("Come!", 2, 3)]
+    words = [{"text": " " + t, "start": a, "end": b} for t, a, b in said]
+    out = speech.lines(words, lambda a, b: "A")
+    assert [x.get("undubbed", False) for x in out] == [False, True, False]
+
+
+def test_shouts_the_detector_misses_are_added():
+    np = pytest.importorskip("numpy")
+    audio = np.zeros(speech.RATE * 6, dtype="float32")
+    for start in (1, 4):
+        audio[start * speech.RATE : (start + 1) * speech.RATE] = 0.3
+    assert speech.loud_voices(audio, [(1.0, 2.0)]) == [(1.0, 2.0), (4.0, 5.0)]
+    assert speech.loud_voices(audio, []) == []
+
+
 def test_whisper_windows_cut_in_silence():
     windows = speech._windows([(0, 5), (6, 20), (21, 30), (60, 130)])
     assert windows[:2] == [(0, 20), (21, 30)]

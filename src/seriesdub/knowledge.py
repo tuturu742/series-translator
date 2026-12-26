@@ -332,9 +332,9 @@ def wanted(tracks, config):
 
 
 def _spoken_lines(episode):
-    """The transcript without songs, which stay as they are."""
+    """The transcript without songs and cries, which stay as they are."""
     lines = _load(episode / "work/transcript.json", [])
-    return [line for line in lines if not line.get("sung")]
+    return [line for line in lines if not line.get("undubbed")]
 
 
 def _transcript_subtitles(tracks, episode, config):
