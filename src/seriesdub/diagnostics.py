@@ -833,7 +833,7 @@ def export_speaker_similarity(
 
     voices_dir = series_p / "kb" / "voices"
     voices_manifest = _read_json(voices_dir / "manifest.json", {}) or {}
-    threshold = float(voices_manifest.get("speaker_match_threshold", 0.72))
+    threshold = float(voices_manifest.get("speaker_match_threshold", 0.6))
     characters = voices_manifest.get("characters", {})
 
     # Load KB centroid embeddings if present

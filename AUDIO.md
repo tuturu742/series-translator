@@ -80,7 +80,7 @@ references you have permission to synthesize.
   mono 16 kHz WAV path and must print a JSON array of floats. Without an
   embedding command, labels stay local to the episode. The longest segment
   per speaker (1 to 12 seconds) supplies the reference. Cosine scores go to
-  `work/similarity.json`. Set `speaker_match_threshold` (default 0.72) or
+  `work/similarity.json`. Set `speaker_match_threshold` (default 0.6) or
   `auto_enroll_new_speakers` (default true) in `kb/voices/manifest.json`.
   New entries store a JSON centroid and one locked WAV. Keep the same
   embedding model across episodes. No automatic voice quality ranking yet.
@@ -103,6 +103,8 @@ references you have permission to synthesize.
   The stage fails when no requested new dub can be synthesized.
   Each successful language produces
   `work/generated/<lang>.wav`.
+  Lines marked `sung` in the transcript are not translated or dubbed; the
+  original singing is mixed back in there. The built-in models set the mark.
   Spoken lines are kept in `work/speech_lines/<lang>/`, so an interrupted
   episode goes on where it stopped and only changed lines are spoken again.
   Expect about 7 seconds per line on Strix Halo with the built-in model.

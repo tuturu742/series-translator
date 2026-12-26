@@ -62,7 +62,8 @@ Logs are in `series/<show>/logs/<episode>.log`.
 
 - Dubbed lines are often longer than the original: in the first real episode, 42% did not fit their
   time at the default tempo cap, and 37% started over the previous line.
-- Song lyrics are transcribed and dubbed as if they were speech, with poor results.
+- Songs are found by a sound classifier and keep the original singing, without subtitles. Tried on
+  few songs so far, so some may still be dubbed as speech.
 - Matching voices across episodes has not been tried with real models. New Russian and English dubs
   have not been made from real episodes. Of the container images, only `workers/speech_worker` has
   been built and run.

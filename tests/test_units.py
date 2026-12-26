@@ -212,6 +212,17 @@ def test_transcript_lines_keep_speakers_apart_and_fit_subtitles():
     assert " ".join(x["text"] for x in out[2:]).split() == long.split()
 
 
+def test_a_first_word_timed_too_early_joins_its_sentence():
+    def word(text, start, end):
+        return {"text": " " + text, "start": start, "end": end}
+
+    words = [word("Hello.", 0, 1), word("We", 1, 1.4), word("should", 3, 3.3), word("go.", 3.3, 4)]
+    out = speech.lines(speech.rejoin(words), lambda a, b: "A")
+    assert [(x["start"], x["text"]) for x in out] == [(0, "Hello."), (2.7, "We should go.")]
+    words[1]["text"] = " Well,"  # a pause after a comma is meant
+    assert speech.rejoin(words) == words
+
+
 def test_whisper_windows_cut_in_silence():
     windows = speech._windows([(0, 5), (6, 20), (21, 30), (60, 130)])
     assert windows[:2] == [(0, 20), (21, 30)]

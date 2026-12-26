@@ -54,6 +54,16 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(k._load(self.kb / "glossary.json", {})["terms"], [term])
         self.assertEqual(k._load(self.kb / "pending_terms.json", [])[0]["proposed"], "Vans")
 
+    def test_transcript_becomes_subtitles_when_the_episode_has_none(self):
+        line = dict(start=1, end=2.5, speaker="A", text="Hello")
+        k._save(self.work / "transcript.json", [line])
+        other = dict(type="subtitle", language="sv")
+        self.assertEqual(k._transcript_subtitles([other], self.episode, self.config), ["en"])
+        written = (self.work / "generated/en.srt").read_text()
+        self.assertEqual(written, "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n")
+        has = [other, dict(type="subtitle", language="en")]
+        self.assertEqual(k._transcript_subtitles(has, self.episode, self.config), [])
+
     def test_only_missing_languages_are_wanted(self):
         def track(kind, lang, **more):
             return dict(type=kind, language=lang, **more)

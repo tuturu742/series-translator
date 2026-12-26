@@ -16,6 +16,7 @@ RATE = 16000
 WHISPER = {"sv": "KBLab/kb-whisper-large"}  # trained by the Swedish national library
 WHISPER_DEFAULT = "openai/whisper-large-v3"
 SPEAKER_MODEL = "speechbrain/spkrec-ecapa-voxceleb"
+SOUND_MODEL = "MIT/ast-finetuned-audioset-10-10-0.4593"
 
 MAX_LINE_S = 6.5
 MAX_LINE_CHARS = 84  # two subtitle lines
@@ -178,15 +179,33 @@ def fit_to_speech(words: list[dict], speech: list[tuple[float, float]]) -> list[
     return out
 
 
+def _ends(word: dict) -> bool:
+    return word["text"].rstrip().endswith((".", "?", "!", "…"))
+
+
+def rejoin(words: list[dict], pause: float = 0.7) -> list[dict]:
+    """Move a sentence's first word up to its second one, across a pause.
+
+    Whisper often times the first word right after the previous sentence, long before it is said.
+    """
+    out = list(words)
+    for i, (w, following) in enumerate(itertools.pairwise(words)):
+        if (
+            (i == 0 or _ends(words[i - 1]))
+            and not w["text"].rstrip().endswith((".", "?", "!", "…", ","))
+            and following["text"].strip()[:1].islower()
+            and following["start"] - w["end"] > pause
+        ):
+            length = min(0.3, w["end"] - w["start"])
+            out[i] = {**w, "start": following["start"] - length, "end": following["start"]}
+    return out
+
+
 def sentences(words: list[dict], pause: float = 0.7) -> list[list[dict]]:
     out: list[list[dict]] = []
     for w in words:
         last = out[-1][-1] if out else None
-        if (
-            last is None
-            or last["text"].rstrip().endswith((".", "?", "!", "…"))
-            or w["start"] - last["end"] > pause
-        ):
+        if last is None or _ends(last) or w["start"] - last["end"] > pause:
             out.append([])
         out[-1].append(w)
     return out
@@ -315,7 +334,65 @@ def transcribe(path: Path, language: str, cues: list[dict] | None = None) -> lis
     if cues:
         words, replaced = correct(words, cues)
         print(f"{replaced} words corrected with subtitles", flush=True)
-    return lines(words, _speakers(audio, speech))
+    return lines(rejoin(words), _speakers(audio, speech))
+
+
+# --- songs ----------------------------------------------------------------------------------
+
+
+def mark_songs(mix: Path, vocals: Path, lines: list[dict]) -> int:
+    """Set `sung` on lines that are sung to music; returns how many."""
+    sounds, voices = _load(mix), _load(vocals)
+
+    def around(audio, line):
+        middle = (line["start"] + line["end"]) / 2
+        return audio[int(max(0, middle - 2.5) * RATE) : int((middle + 2.5) * RATE)]
+
+    maybe = [
+        line
+        for line, (talk, music, _) in zip(
+            lines, _sound_scores([around(sounds, x) for x in lines]), strict=True
+        )
+        if talk < 0.28 and music > 0.4 and line["end"] - line["start"] > 1.5  # not a shout
+    ]
+    # Talk over loud music looks the same, but its separated voice holds no tune.
+    found = 0
+    scores = _sound_scores([around(voices, x) for x in maybe])
+    for line, (_, music, singing) in zip(maybe, scores, strict=True):
+        if max(music, singing) > 0.05:
+            line["sung"] = True
+            found += 1
+    return found
+
+
+def _sound_scores(clips: list) -> list[tuple[float, float, float]]:
+    """How much each clip sounds like talk, music and singing."""
+    import torch
+    from transformers import ASTForAudioClassification, AutoFeatureExtractor
+
+    if not clips:
+        return []
+    torch.set_num_threads(os.cpu_count() // 2 or 1)
+    folder = _snapshot(SOUND_MODEL)
+    extract = AutoFeatureExtractor.from_pretrained(folder)
+    # Ten times quicker on Strix Halo than the default attention at full precision.
+    kind = torch.float16 if _device() == "cuda" else torch.float32
+    model = ASTForAudioClassification.from_pretrained(folder, attn_implementation="eager")
+    model = model.to(_device(), kind).eval()
+    ids = model.config.label2id
+    singing = [i for name, i in ids.items() if "singing" in name.lower() or name == "Choir"]
+    singing = [i for i in singing if i != ids.get("Singing bowl")]
+    out = []
+    for i in range(0, len(clips), 16):
+        report(i / len(clips), "looking for songs")
+        x = extract(clips[i : i + 16], sampling_rate=RATE, return_tensors="pt")
+        with torch.inference_mode():
+            y = torch.sigmoid(model(x["input_values"].to(_device(), kind)).logits.float()).cpu()
+        out += [
+            (float(row[ids["Speech"]]), float(row[ids["Music"]]), float(row[singing].max()))
+            for row in y
+        ]
+    return out
 
 
 # --- speakers -------------------------------------------------------------------------------
@@ -360,7 +437,7 @@ def embedding(path: Path) -> list[float]:
     return (mean / np.linalg.norm(mean)).tolist()
 
 
-def _speakers(audio, speech, size=1.5, step=0.75, distance=0.62, margin=0.1):
+def _speakers(audio, speech, size=1.5, step=0.75, distance=0.7, margin=0.1):
     """Cluster short windows of speech by voice; returns a function naming who speaks when."""
     import numpy as np
     from sklearn.cluster import AgglomerativeClustering

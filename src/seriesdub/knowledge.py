@@ -331,6 +331,33 @@ def wanted(tracks, config):
     return dubs, missing("subtitle", config.get("subtitle_policy", {}).get("overwrite_existing"))
 
 
+def _spoken_lines(episode):
+    """The transcript without songs, which stay as they are."""
+    lines = _load(episode / "work/transcript.json", [])
+    return [line for line in lines if not line.get("sung")]
+
+
+def _transcript_subtitles(tracks, episode, config):
+    """Write subtitles in the spoken language from the transcript, if the episode has none."""
+    source = config["source_lang"]
+    transcript = _spoken_lines(episode)
+    have = {
+        t["language"]
+        for t in tracks
+        if t["type"] == "subtitle" and not t.get("forced") and t.get("disposition") != "dropped"
+    }
+    if have & {source, "und"} or not transcript or "asr" not in config.get("plan", ["asr"]):
+        return []
+    path = episode / f"work/generated/{source}.srt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(path, "".join(_cue(n, x, x["text"]) for n, x in enumerate(transcript, 1)))
+    return [source]
+
+
+def _cue(number, line, text):
+    return f"{number}\n{_stamp(line['start'])} --> {_stamp(line['end'])}\n{text}\n\n"
+
+
 def _inputs(episode, config):
     tracks = _load(episode / config.get("_manifest", "manifest.json"), {}).get("tracks", [])
     subs = [
@@ -346,7 +373,7 @@ def _inputs(episode, config):
             bases.setdefault(t["language"], _subtitles(t))
     lines = []
     if "asr" in config.get("plan", ["asr"]):
-        lines = _load(episode / "work/transcript.json", [])
+        lines = _spoken_lines(episode)
         for lang, rows in _load(episode / "work/base_dubs.json", {}).items():
             bases.setdefault(lang, []).extend(rows)
     if not lines:
@@ -491,8 +518,9 @@ def translate(series, source, episode, config):
     settings = config.get("llm", {})
     manifest = _load(episode / config.get("_manifest", "manifest.json"), {})
     dubs, subtitles = wanted(manifest.get("tracks", []), config)
+    original = _transcript_subtitles(manifest.get("tracks", []), episode, config)
     if not dubs | subtitles:
-        return dict(lines=0, targets=[], subtitles=[], conflicts=0, warnings=[])
+        return dict(lines=0, targets=[], subtitles=original, conflicts=0, warnings=[])
     lines, bases = _inputs(episode, config)
     work = episode / "work"
     generated = work / "generated"
@@ -543,10 +571,7 @@ def translate(series, source, episode, config):
                 ):
                     script.append(dict(line, text=spoken))
                     translated.append((line, sub))
-                    cues.append(
-                        f"{len(script)}\n{_stamp(line['start'])} --> "
-                        f"{_stamp(line['end'])}\n{sub}\n\n"
-                    )
+                    cues.append(_cue(len(script), line, sub))
                 source_text = "\n".join(row["text"] for row in rows)
                 for name, value in final["terms"].items():
                     if (
@@ -566,7 +591,7 @@ def translate(series, source, episode, config):
     return dict(
         lines=len(lines),
         targets=[x for x in config["target_langs"] if x in dubs | subtitles],
-        subtitles=[x for x in config["target_langs"] if x in subtitles],
+        subtitles=original + [x for x in config["target_langs"] if x in subtitles],
         conflicts=conflicts,
         warnings=warnings,
     )

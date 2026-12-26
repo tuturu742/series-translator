@@ -127,6 +127,15 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         self.assertEqual([spoken(0.1), spoken(0.5), spoken(3)], [2.1, 2.16, 2.16])
         self.assertEqual(audio._short_pauses(sound(1, 0).tobytes(), 1000), b"")
 
+    def test_songs_keep_the_original_singing(self):
+        def line(start, end, sung):
+            return dict(start=start, end=end, text="La", **({"sung": True} if sung else {}))
+
+        lines = [line(0, 4.8, False), line(5, 6, True), line(8, 9, True), line(9.2, 10, False)]
+        self.assertEqual(audio._songs(lines), [[4.8, 9.2]])
+        self.assertEqual(audio._songs([line(20, 21, True), line(30, 31, True)])[1], [29.5, 31.5])
+        self.assertEqual(audio._songs(lines[:1]), [])
+
     def test_mix_overlap(self):
         from array import array
 

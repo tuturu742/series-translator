@@ -472,6 +472,18 @@ def asr(series, source, episode, config):
     if "separate" not in config.get("plan", []):
         separate(series, source, episode, config)
     lines = _transcribe(work, work / "speech.wav", settings, lang, _spoken_cues(tracks, lang))
+    warnings = []
+    songs = 0
+    if settings.get("whisperx") == BUILTIN:
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            mix = Path(tmp) / "mix.wav"
+            sound = ["-af", "aresample=async=1:first_pts=0", "-ar", speech.RATE, "-ac", 1]
+            _ff(*_input(track), *sound, mix)
+            try:
+                songs = speech.mark_songs(mix, work / "speech.wav", lines)
+            except FileNotFoundError:  # models fetched before this one was needed
+                message = "songs are treated as speech: run scripts/fetch-models.sh again"
+                warnings.append(dict(kind="no_song_model", message=message))
     bases = {}
     for legacy in tracks:
         if (
@@ -495,7 +507,7 @@ def asr(series, source, episode, config):
     _save(work / "base_dubs.json", bases)
     _save(work / "transcript.json", lines)
     _save(work / "segments.json", lines)
-    return {"language": lang, "segments": len(lines)}
+    return {"language": lang, "segments": len(lines), "sung": songs, "warnings": warnings}
 
 
 def _cos(a, b):
@@ -518,7 +530,7 @@ def diarize(series, source, episode, config):
     else:
         for i, speaker in enumerate(sorted({line["speaker"] for line in lines} - {"UNKNOWN"})):
             # Several of the longest lines describe a voice better than one.
-            spoken = [x for x in lines if x["speaker"] == speaker]
+            spoken = [x for x in lines if x["speaker"] == speaker and not x.get("sung")]
             picked, duration = [], 0
             for line in sorted(spoken, key=lambda x: x["start"] - x["end"]):
                 if duration >= 10:
@@ -553,7 +565,7 @@ def diarize(series, source, episode, config):
             }
             matrix[speaker] = scores
             best = max(scores, key=scores.get, default=None)
-            if best and scores[best] >= bank.get("speaker_match_threshold", 0.72):
+            if best and scores[best] >= bank.get("speaker_match_threshold", 0.6):
                 mapping[speaker] = best
             elif bank.get("auto_enroll_new_speakers", True):
                 n = len(characters) + 1
@@ -800,6 +812,24 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
     return bool(pending), warnings
 
 
+def _songs(transcript, pad=0.5, gap=4.0):
+    """Where to keep the original singing: sung lines, joined when only music is between them."""
+    spans = []
+    talk_end = 0.0
+    joined = False
+    for line in sorted(transcript, key=lambda x: x["start"]):
+        if not line.get("sung"):
+            if joined:  # someone talks right after the song
+                spans[-1][1] = max(min(spans[-1][1], line["start"]), spans[-1][0])
+            talk_end, joined = line["end"], False
+        elif joined and line["start"] - spans[-1][1] < gap:
+            spans[-1][1] = line["end"] + pad
+        else:
+            spans.append([max(talk_end, line["start"] - pad), line["end"] + pad])
+            joined = True
+    return spans
+
+
 def tts(series, source, episode, config):
     work = episode / "work"
     settings = config.get("audio", {})
@@ -811,6 +841,8 @@ def tts(series, source, episode, config):
     output.mkdir(exist_ok=True)
     policy = config.get("audio_policy", {})
     tracks = json.loads((episode / config.get("_manifest", "manifest.json")).read_text())["tracks"]
+    transcript = work / "transcript.json"
+    songs = _songs(json.loads(transcript.read_text())) if transcript.exists() else []
     created = []
     failed = []
     warnings = []
@@ -856,15 +888,14 @@ def tts(series, source, episode, config):
                         "[0:a][side]sidechaincompress=threshold=0.03:ratio=6[bed];"
                         "[bed][voice]"
                     )
-                _ff(
-                    "-i",
-                    bed,
-                    "-i",
-                    voice,
-                    "-filter_complex",
-                    graph + "amix=inputs=2:normalize=0,alimiter",
-                    tmp / "mix.wav",
-                )
+                inputs = ["-i", bed, "-i", voice]
+                if songs and (work / "vocals.wav").exists():
+                    inputs += ["-i", work / "vocals.wav"]
+                    sung = "+".join(f"between(t,{a:.2f},{b:.2f})" for a, b in songs)
+                    graph = f"[2:a]volume=0:enable='not({sung})'[sung];{graph}[sung]"
+                count = len(inputs) // 2
+                graph += f"amix=inputs={count}:normalize=0,alimiter"
+                _ff(*inputs, "-filter_complex", graph, tmp / "mix.wav")
                 voice = tmp / "mix.wav"
             else:
                 warnings.append(

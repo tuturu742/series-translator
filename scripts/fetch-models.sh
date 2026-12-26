@@ -10,6 +10,7 @@ whisper=(--include '*.json' --include '*.txt' --include 'model.safetensors')
 hf download openai/whisper-large-v3 "${whisper[@]}"
 hf download KBLab/kb-whisper-large "${whisper[@]}"
 hf download speechbrain/spkrec-ecapa-voxceleb
+hf download MIT/ast-finetuned-audioset-10-10-0.4593 --include '*.json' --include '*.safetensors'
 hf download ResembleAI/chatterbox --include ve.pt --include 't3_mtl23ls_v2.safetensors' \
     --include s3gen.pt --include grapheme_mtl_merged_expanded_v1.json --include conds.pt \
     --include Cangjie5_TC.json
