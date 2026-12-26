@@ -272,12 +272,18 @@ def correct(words: list[dict], cues: list[dict]) -> tuple[list[dict], int]:
     out, replaced = [], 0
     for tag, i1, i2, j1, j2 in blocks:
         mine, other = words[i1:i2], theirs[j1:j2]
-        near = all(s - 2 <= w["start"] <= e + 2 for w in mine for _, s, e in other)
         if tag == "equal":
-            for w, (token, _, _) in zip(mine, other, strict=True):
+            for w, (token, s, e) in zip(mine, other, strict=True):
+                if not s - 2 <= w["start"] <= e + 2:
+                    out.append(w.copy())
+                    continue
                 heard = w["text"].strip()
                 out.append({**w, "text": " " + written(token, heard)})
-        elif tag == "replace" and near and max(len(mine), len(other)) <= 4:
+        elif (
+            tag == "replace"
+            and max(len(mine), len(other)) <= 4
+            and all(s - 2 <= w["start"] <= e + 2 for w in mine for _, s, e in other)
+        ):
             start, end = mine[0]["start"], mine[-1]["end"]
             for n, (token, _, _) in enumerate(other):
                 heard = mine[min(n, len(mine) - 1)]["text"].strip()
@@ -290,7 +296,7 @@ def correct(words: list[dict], cues: list[dict]) -> tuple[list[dict], int]:
                 out.append({"text": " " + written(token, heard), **times})
             replaced += len(mine)
         else:
-            out += mine
+            out.extend(w.copy() for w in mine)
     if shouted:  # lower case came from what was heard, where sentences ended elsewhere
         for before, w in itertools.pairwise(out):
             if before["text"].rstrip('"').endswith((".", "?", "!")):
@@ -421,6 +427,49 @@ def _merge_voices(x, labels, alike: float = 0.6):
 
 # --- voice cloning --------------------------------------------------------------------------
 
+_SILERO_VOWEL = re.compile(r"\+([аеиоуыэюяАЕИОУЫЭЮЯ])")
+_SILERO_YO = re.compile(r"\+([ёЁ])")
+_STRESSED_WORD = re.compile(r"\S*\u0301\S*")
+
+
+def format_silero_stress(text: str) -> str:
+    """Convert Silero's leading `+` stress marker to Chatterbox's combining acute (`\\u0301`).
+
+    `ё`/`Ё` is inherently stressed in Russian and left without `\\u0301` so NFKD does not
+    emit two combining marks (`\\u0308\\u0301`). Literal `+` before digits or spaces is kept.
+    """
+    text = _SILERO_YO.sub(r"\1", text)
+    return _SILERO_VOWEL.sub("\\1\u0301", text)
+
+
+@functools.cache
+def _ru_accentor():
+    """Load the bundled MIT-licensed Silero Russian stress + homograph model, if installed."""
+    try:
+        import torch
+
+        threads = torch.get_num_threads()
+        try:
+            from silero_stress import load_accentor
+
+            return load_accentor()
+        finally:
+            torch.set_num_threads(threads)
+    except ImportError:
+        return None
+
+
+def stress_russian(text: str) -> str:
+    """Place combining-acute stress marks on Russian text before Chatterbox NFKD preprocessing."""
+    if not text or not any("\u0400" <= c <= "\u04ff" for c in text):
+        return text
+    accentor = _ru_accentor()
+    if accentor is None:
+        return text
+    ignore = _STRESSED_WORD.findall(text) or None
+    stressed = accentor(text, stress_single_vowel=False, words_to_ignore=ignore)
+    return format_silero_stress(stressed)
+
 
 def _in_fixed_sizes(vocoder, step: int = 100):
     """Pad spectrograms to multiples of 2 s, and cut the sound to what was asked for.
@@ -448,6 +497,8 @@ class Voice:
 
         # It would download a word splitter that only Chinese needs.
         tokenizer.ChineseCangjieConverter._init_segmenter = lambda self: None
+        # Stress runs in say() before Chatterbox's NFKD pass so ё/й and casing stay intact.
+        tokenizer.add_russian_stress = lambda text: text
         self.model = ChatterboxMultilingualTTS.from_pretrained(device=_device())
         self.model.s3gen.hift_inference = _in_fixed_sizes(self.model.s3gen.hift_inference)
         self.prepared: dict[str, object] = {}
@@ -455,6 +506,8 @@ class Voice:
     def say(self, text: str, language: str, reference: str, out: Path) -> None:
         import soundfile
 
+        if language == "ru":
+            text = stress_russian(text)
         if reference not in self.prepared:
             self.model.prepare_conditionals(reference)
             self.prepared[reference] = self.model.conds

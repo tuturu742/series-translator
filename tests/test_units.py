@@ -265,3 +265,19 @@ def test_shortened_subtitles_do_not_change_the_transcript():
 
     words = _heard("Well I really do not think that we should be going there tonight")
     assert correct(words, [{"start": 0, "end": 6, "text": "We should stay home."}]) == (words, 0)
+
+
+def test_distant_caption_does_not_change_punctuation():
+    from seriesdub.speech import correct
+
+    words = _heard("I know the answer")
+    cues = [{"start": 60, "end": 63, "text": "I KNOW. THE ANSWER?"}]
+    assert correct(words, cues) == (_heard("I know the answer"), 0)
+
+
+def test_recapitalizing_unmatched_speech_leaves_input_intact():
+    from seriesdub.speech import correct
+
+    words = _heard("Yes well I agree")
+    correct(words, [{"start": 0, "end": 3, "text": "YES. I AGREE."}])
+    assert words == _heard("Yes well I agree")

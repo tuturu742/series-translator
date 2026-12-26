@@ -6,7 +6,6 @@ import itertools
 import json
 import math
 import re
-import shutil
 import statistics
 import subprocess
 import tempfile
@@ -29,7 +28,10 @@ def _save(path, value):
 
 
 def _ff(*args):
-    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", *map(str, args)], check=True)
+    command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", *map(str, args)]
+    done = subprocess.run(command, stderr=subprocess.PIPE, text=True, errors="replace")
+    if done.returncode:
+        raise ValueError(f"ffmpeg failed: {done.stderr.strip()[-500:]}")
 
 
 def _input(track):
@@ -145,7 +147,8 @@ def _fit_pieces(reference, cues, radius, jump=3 * HZ, step=0.5 * HZ, shortest=60
     spans = [(a, min(max(b, end), a + 10 * HZ)) for (a, b), end in zip(cues, ends, strict=True)]
     size = reference.bit_length()
     p = reference.bit_count() / max(1, size)
-    q = sum(b - a for a, b in cues) / max(1, sum(b - a for a, b in spans))
+    talking_steps = sum(min(b - a, 10 * HZ) for a, b in cues)
+    q = talking_steps / max(1, sum(b - a for a, b in spans))
     lags = range(-radius, radius + 1)
     total = [0.0] * len(lags)
     came = []
@@ -253,7 +256,7 @@ def _shift_pieces(text, pieces):
         if first and ("-->" in line or line.startswith("Dialogue:")):
             start = _seconds(first)
             # Times were rounded to steps when the pieces were found.
-            offset = [o for s, o in pieces if s <= start + 1 / HZ] or [pieces[0][1]]
+            offset = [o for s, o in pieces if round(s * HZ) <= round(start * HZ)] or [pieces[0][1]]
             line = _shift(line, offset[-1], 1)
         out.append(line)
     return "".join(out)
@@ -594,6 +597,20 @@ def _digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def _clip_duration(path):
+    """Check that the last declared PCM frame is readable before reusing a speech line."""
+    try:
+        with wave.open(str(path), "rb") as wav:
+            frames = wav.getnframes()
+            if frames and wav.getframerate() > 0:
+                wav.setpos(frames - 1)
+                if len(wav.readframes(1)) == wav.getnchannels() * wav.getsampwidth():
+                    return frames / wav.getframerate()
+    except (FileNotFoundError, wave.Error, EOFError):
+        pass
+    return None
+
+
 def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
     model = None
     rate = 24000
@@ -662,16 +679,16 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
         identity = json.dumps([lang, line["text"], voice, command])
         raw = kept / (hashlib.sha256(identity.encode()).hexdigest()[:32] + ".wav")
         used.add(raw)
-        if not raw.exists():  # an interrupted episode goes on where it stopped
+        seconds = _clip_duration(raw)
+        if seconds is None:
             clip = tmp / "clip.wav"
             clip.unlink(missing_ok=True)
             synthesize(line, reference, clip)
-            with wave.open(str(clip), "rb") as wav:
-                if not wav.getnframes():
-                    raise ValueError("Empty speech clip")
-            shutil.move(clip, raw)
-        with wave.open(str(raw), "rb") as wav:
-            factor = wav.getnframes() / wav.getframerate() / duration
+            seconds = _clip_duration(clip)
+            if seconds is None:
+                raise ValueError("Empty or incomplete speech clip")
+            clip.replace(raw)
+        factor = seconds / duration
         if factor > limit:
             warnings.append(
                 dict(
@@ -815,7 +832,7 @@ def tts(series, source, episode, config):
                     "-i",
                     voice,
                     "-filter_complex",
-                    graph + "amix=inputs=2:normalize=0,alimiter=latency=1",
+                    graph + "amix=inputs=2:normalize=0,alimiter",
                     tmp / "mix.wav",
                 )
                 voice = tmp / "mix.wav"

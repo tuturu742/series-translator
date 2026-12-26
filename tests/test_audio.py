@@ -81,6 +81,10 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         before = [p.stat().st_mtime_ns for p in kept]
         audio.tts(*self.args)  # nothing changed: the line is not spoken again
         self.assertEqual((len(kept), [p.stat().st_mtime_ns for p in kept]), (1, before))
+        for broken in (kept[0].read_bytes()[:-100], b"RIFF"):
+            kept[0].write_bytes(broken)
+            self.assertEqual(audio.tts(*self.args)["generated"], ["sv"])
+            self.assertGreater(kept[0].stat().st_size, len(broken))
         script[0]["end"] = 1.5
         script.append(dict(start=2, end=5, speaker="UNKNOWN", text="Hello"))
         script.append(dict(start=6, end=5, speaker="A", text="Invalid"))
@@ -149,6 +153,16 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         for (start, offset), (moved_at, move) in zip(pieces, moves, strict=True):
             self.assertAlmostEqual(offset, -move, delta=0.1)
             self.assertAlmostEqual(start, moved_at + move, delta=12)
+
+    def test_long_cue_uses_same_cap_as_its_span(self):
+        hz = audio.HZ
+        cues = [(0, 90 * hz)] + [(s * hz, (s + 1) * hz) for s in range(93, 170, 4)]
+        reference = sum(((1 << (b - a)) - 1) << (a + hz) for a, b in cues)
+        self.assertEqual(audio._fit_pieces(reference, cues, 4 * hz), [(0, hz, 1.0)])
+
+    def test_cue_before_cut_keeps_previous_offset(self):
+        moved = audio._shift_pieces("00:00:59,960 --> 00:01:00,000", [(0, 1), (60, -5)])
+        self.assertEqual(moved, "00:01:00,960 --> 00:01:01,000")
 
     def test_pieces_move_each_cue_once(self):
         text = "1\n00:00:01,000 --> 00:00:02,000\nA\n\n2\n00:01:00,000 --> 00:01:01,500\nB\n"

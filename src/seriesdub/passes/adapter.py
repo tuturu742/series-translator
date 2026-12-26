@@ -68,8 +68,9 @@ def run(ctx: PassContext) -> PassResult:
     server = ctx.runtimes.llm_server
     if name == "translate" and server and any(knowledge.wanted(tracks, profile)):
         try:
-            with llm_server.running(server, ctx.check_cancel) as endpoint:
-                profile["llm"].update(endpoint=endpoint, model=Path(server.model).stem)
+            with llm_server.running(server, ctx.check_cancel, log=ctx.log) as endpoint:
+                model_name = Path(server.model).expanduser().resolve().stem
+                profile["llm"].update(endpoint=endpoint, model=model_name)
                 report = _call(ctx, profile)
         except llm_server.ServerError as exc:
             raise PassError(str(exc)) from exc
