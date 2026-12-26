@@ -8,6 +8,7 @@ import wave
 from pathlib import Path
 
 from seriesdub import audio
+from seriesdub.config import SeriesConfig
 
 
 class SyncTests(unittest.TestCase):
@@ -138,7 +139,8 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
 
     def test_respell_whole_words_only(self):
         lines = [dict(text="Smyth, Smythe and Smyths")]
-        audio._respell(lines, {"Smyth": "Smith"})
+        config = SeriesConfig.model_validate({"audio": {"spelling": {"Smyth": "Smith"}}})
+        audio._respell(lines, config.audio.spelling)
         self.assertEqual(lines[0]["text"], "Smith, Smythe and Smyths")
 
     def test_mix_overlap(self):

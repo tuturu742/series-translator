@@ -96,6 +96,7 @@ class AudioConfig(_Section):
     embedding_command: list[str] = []
     tts_command: list[str] = []
     preview_espeak: bool = False
+    spelling: dict[str, str] = {}  # misheard name = the right one
 
 
 class SeriesConfig(_Section):
