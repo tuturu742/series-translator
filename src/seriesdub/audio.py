@@ -733,9 +733,15 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
             clip = tmp / "clip.wav"
             shortest = math.inf
             # A cloned voice sometimes rambles on after the text; another try rarely does.
-            for _ in range(3 if command == BUILTIN and reference else 1):
+            tries = 3 if command == BUILTIN and reference else 1
+            for attempt in range(1, tries + 1):
                 clip.unlink(missing_ok=True)
-                synthesize(line, reference, clip)
+                try:
+                    synthesize(line, reference, clip)
+                except ValueError:
+                    if attempt < tries or shortest < math.inf:
+                        continue
+                    raise
                 length = _clip_duration(clip)
                 if length is None:
                     raise ValueError("Empty or incomplete speech clip")

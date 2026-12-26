@@ -85,11 +85,24 @@ class KnowledgeTests(unittest.TestCase):
         reply = {"choices": [{"message": {"content": '{"draft": ["a", "b"]}'}}]}
         with patch.object(k.urllib.request, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value = io.BytesIO(json.dumps(reply).encode())
-            k._chat({}, k._DRAFT, {"lines": [1, 2]})
+            lines = [dict(start=0, end=1, text="A"), dict(start=1.5, end=9, text="B")]
+            k._chat({}, k._DRAFT, {"lines": lines})
         body = json.loads(urlopen.call_args[0][0].data)
         self.assertLess(body["max_tokens"], 1000)
         draft = body["response_format"]["json_schema"]["schema"]["properties"]["draft"]
-        self.assertEqual((draft["minItems"], draft["maxItems"]), (2, 2))
+        self.assertEqual(draft["required"], ["1", "2"])
+        sent = json.loads(body["messages"][1]["content"])["lines"]
+        self.assertEqual(sent, {"1": dict(text="A", room=24), "2": dict(text="B", room=144)})
+
+    def test_dashes_the_source_does_not_have_are_removed(self):
+        self.assertEqual(k._no_dash("Hej", "— Привет"), "Привет")
+        self.assertEqual(k._no_dash("- Hej", "- Привет"), "- Привет")
+
+    @patch.object(k, "_chat")
+    def test_junk_in_place_of_a_line_is_asked_again(self, chat):
+        payload = {"lines": [dict(text="Hello"), dict(text="...")]}
+        chat.side_effect = [{"draft": {"1": "],", "2": "..."}}, {"draft": {"1": "Hej", "2": "..."}}]
+        self.assertEqual(k._validated_chat({}, k._DRAFT, payload), {"draft": ["Hej", "..."]})
 
     @patch.object(k, "_chat")
     def test_translation(self, chat):

@@ -589,5 +589,8 @@ class Voice:
             self.model.prepare_conditionals(reference)
             self.prepared[reference] = self.model.conds
         self.model.conds = self.prepared[reference]
-        audio = self.model.generate(text, language_id=language)
+        try:
+            audio = self.model.generate(text, language_id=language)
+        except IndexError as exc:  # it sometimes stops before the first sound of a short line
+            raise ValueError(f"nothing was spoken for {text!r}") from exc
         soundfile.write(str(out), audio.squeeze(0).numpy(), self.model.sr, "PCM_16")
