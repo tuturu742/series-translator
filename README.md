@@ -5,10 +5,9 @@ audio, repaired older dubs, new dubs in the characters' own voices, and subtitle
 Russian and Swedish. Everything runs locally; the target is an AMD Strix Halo machine with 128 GB
 of unified memory.
 
-> **Status: early.** Packaging and the resync of dubs and subtitles have run on a few real episodes.
-> Vocal separation, transcription and speaker detection have run on one, and translation on parts
-> of two. New dubs with cloned voices have only been tested with stand-ins, and no episode has gone
-> through all passes yet. See [Known limits](#known-limits).
+> **Status: early.** One real episode has gone from file to MKV with a new Swedish dub in cloned
+> voices. It is understandable, but many lines overlap. Video cleaning and the wiki have not run on
+> real data. See [Known limits](#known-limits).
 
 ## Install
 
@@ -61,8 +60,12 @@ Logs are in `series/<show>/logs/<episode>.log`.
 
 ## Known limits
 
-- Voice cloning and matching voices across episodes have not been tried with real models. Of the
-  container images, only `workers/speech_worker` has been built and run.
+- Dubbed lines are often longer than the original: in the first real episode, 42% did not fit their
+  time at the default tempo cap, and 37% started over the previous line.
+- Song lyrics are transcribed and dubbed as if they were speech, with poor results.
+- Matching voices across episodes has not been tried with real models. New Russian and English dubs
+  have not been made from real episodes. Of the container images, only `workers/speech_worker` has
+  been built and run.
 - Short lines are sometimes given to the wrong speaker.
 - Subtitles made for another cut are realigned; dubs made for another cut are left alone.
 - Embedded cover art is not carried over.

@@ -91,13 +91,15 @@ references you have permission to synthesize.
   from standard input and write a PCM WAV. For a local timing preview
   without speaker references, use `tts_command = []` and
   `preview_espeak = true` with espeak-ng installed. This preview uses generic
-  voices. FFmpeg fits the speech tempo and ducks the accompaniment using
+  voices. A line that does not fit its time first loses its long pauses, then
+  FFmpeg raises the tempo up to the cap. The built-in model speaks a line up
+  to three times when it rambles on after the text. FFmpeg also ducks the accompaniment using
   sidechain compression. Missing references fall back to the first available
   character by ID, then to espeak-ng if the bank has no usable references.
   Speech that exceeds the tempo cap continues past its scheduled end.
-  Overlaps are mixed at their original timestamps. Warnings mark overlaps
-  beyond 100 ms, fallback voices, capped tempo, skipped lines and missing
-  accompaniment. A language with no usable speech is flagged and skipped.
+  Overlaps are mixed at their original timestamps. Warnings mark
+  fallback voices, skipped lines and missing accompaniment, and count the
+  lines over the tempo cap and overlaps beyond 100 ms. A language with no usable speech is flagged and skipped.
   The stage fails when no requested new dub can be synthesized.
   Each successful language produces
   `work/generated/<lang>.wav`.

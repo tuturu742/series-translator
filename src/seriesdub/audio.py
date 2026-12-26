@@ -611,12 +611,49 @@ def _clip_duration(path):
     return None
 
 
+def _pcm(path, rate):
+    """Decode a speech line to mono 16-bit samples."""
+    command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path)]
+    return subprocess.check_output([*command, "-ar", str(rate), "-ac", "1", "-f", "s16le", "-"])
+
+
+def _faster(pcm, rate, tempo):
+    raw = ["-f", "s16le", "-ar", str(rate), "-ac", "1"]
+    command = ["ffmpeg", "-loglevel", "error", *raw, "-i", "-", "-af", f"atempo={tempo}", *raw, "-"]
+    return subprocess.run(command, input=pcm, stdout=subprocess.PIPE, check=True).stdout
+
+
+def _short_pauses(pcm, rate, keep=0.16):
+    """Trim silent ends, and pauses to `keep` seconds.
+
+    Cloned voices pause inside sentences for much longer than people do. FFmpeg's silenceremove
+    keeps a different length in each version.
+    """
+    samples = array("h", pcm)
+    step = rate // 50
+    out = array("h")
+    quiet = array("h")
+    for i in range(0, len(samples), step):
+        frame = samples[i : i + step]
+        if max(max(frame), -min(frame)) < 330:  # -40 dB
+            quiet.extend(frame)
+            continue
+        if out:
+            half = round(rate * keep / 2)
+            out.extend(quiet if len(quiet) <= 2 * half else quiet[:half] + quiet[-half:])
+        quiet = array("h")
+        out.extend(frame)
+    return out.tobytes()
+
+
 def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
     model = None
     rate = 24000
     cursor = 0
     pending = array("h")
     warnings = []
+    late = []  # (tempo needed, start) of lines that do not fit
+    overlaps = []
     used = set()
     kept.mkdir(parents=True, exist_ok=True)
     references = {}
@@ -682,40 +719,29 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
         seconds = _clip_duration(raw)
         if seconds is None:
             clip = tmp / "clip.wav"
-            clip.unlink(missing_ok=True)
-            synthesize(line, reference, clip)
-            seconds = _clip_duration(clip)
-            if seconds is None:
-                raise ValueError("Empty or incomplete speech clip")
-            clip.replace(raw)
+            shortest = math.inf
+            # A cloned voice sometimes rambles on after the text; another try rarely does.
+            for _ in range(3 if command == BUILTIN and reference else 1):
+                clip.unlink(missing_ok=True)
+                synthesize(line, reference, clip)
+                length = _clip_duration(clip)
+                if length is None:
+                    raise ValueError("Empty or incomplete speech clip")
+                spoken = len(_short_pauses(_pcm(clip, rate), rate)) / 2 / rate
+                if spoken < shortest:
+                    shortest, seconds = spoken, length
+                    clip.replace(raw)
+                if spoken <= 1 + 0.13 * len(line["text"]):
+                    break
         factor = seconds / duration
+        pcm = _pcm(raw, rate)
+        if factor > 1:
+            pcm = _short_pauses(pcm, rate) or pcm
+            factor = len(pcm) / 2 / rate / duration
         if factor > limit:
-            warnings.append(
-                dict(
-                    kind="tempo_capped",
-                    at_s=line["start"],
-                    message=f"{lang}: needs {factor:.2f}x tempo, capped at {limit}x",
-                )
-            )
-        pcm = subprocess.check_output(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-i",
-                str(raw),
-                "-af",
-                f"atempo={min(limit, max(1, factor))}",
-                "-ar",
-                str(rate),
-                "-ac",
-                "1",
-                "-f",
-                "s16le",
-                "-",
-            ]
-        )
+            late.append((factor, line["start"]))
+        if factor > 1:
+            pcm = _faster(pcm, rate, min(limit, factor))
         if not pcm:
             raise ValueError("Empty speech clip")
         return pcm
@@ -756,17 +782,21 @@ def _render(lines, lang, voices, characters, command, limit, tmp, output, kept):
                 stream.writeframesraw(bytes(2 * gap))
                 cursor += gap
             if len(pending) > rate * 0.1:
-                warnings.append(
-                    dict(
-                        kind="speech_overlap",
-                        at_s=line["start"],
-                        message=f"{lang}: mixed overlapping speech",
-                    )
-                )
+                overlaps.append(line["start"])
             _mix(pending, pcm)
         stream.writeframesraw(pending)
     for old in set(kept.glob("*.wav")) - used:  # lines that have changed since
         old.unlink()
+    if late:
+        worst, at = max(late)
+        message = (
+            f"{lang}: {len(late)} of {len(ordered)} lines are too long for their time, "
+            f"even at {limit}x tempo; the worst needs {worst:.1f}x"
+        )
+        warnings.append(dict(kind="tempo_capped", at_s=at, message=message))
+    if overlaps:
+        message = f"{lang}: {len(overlaps)} of {len(ordered)} lines start over the previous one"
+        warnings.append(dict(kind="speech_overlap", at_s=overlaps[0], message=message))
     return bool(pending), warnings
 
 

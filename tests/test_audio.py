@@ -114,6 +114,19 @@ out = pathlib.Path(sys.argv[sys.argv.index('--output_dir')+1])
         self.assertEqual(partial["generated"], ["ru"])
         self.assertIn("missing_dub", [item["kind"] for item in partial["warnings"]])
 
+    def test_long_pauses_are_cut_and_short_ones_stay(self):
+        from array import array
+
+        def sound(seconds, level):
+            return array("h", [level] * round(1000 * seconds))
+
+        def spoken(pause):
+            parts = sound(0.5, 0) + sound(1, 9000) + sound(pause, 0) + sound(1, 9000)
+            return len(audio._short_pauses((parts + sound(2, 5)).tobytes(), 1000)) / 2000
+
+        self.assertEqual([spoken(0.1), spoken(0.5), spoken(3)], [2.1, 2.16, 2.16])
+        self.assertEqual(audio._short_pauses(sound(1, 0).tobytes(), 1000), b"")
+
     def test_mix_overlap(self):
         from array import array
 
